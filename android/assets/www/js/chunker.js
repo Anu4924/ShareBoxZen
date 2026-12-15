@@ -1,23 +1,27 @@
 /**
- * ShareBoxZen - Turbo Chunker Engine
- * Optimized for Multi-GB transfers (e.g. 5GB+ files) with:
- * - Dynamic adaptive chunk sizing (up to 32MB chunks)
- * - 6x parallel worker pool saturation
- * - Instant non-blocking cryptographic fingerprinting
+ * ShareBoxZen - Turbo Chunker Engine v2
+ * Engineered for Multi-GB & High-Speed Large MB Transfers with:
+ * - Zero-delay instant upload start (no blocking pre-scan before chunk 0)
+ * - Adaptive 1MB–6MB proxy/mobile-safe chunk sizing
+ * - 8x parallel worker pool saturation
+ * - Real-time XHR byte-level progress across all 8 parallel streams
+ * - Per-chunk hardware SHA-256 verification (X-Chunk-Hash)
  * - Resilient auto-pause on network drop & seamless resume
- * - Smooth moving-average speed & ETA metrics
  */
 
 class ZenChunker {
   constructor(options = {}) {
     this.file = null;
     this.options = options;
-    this.chunkSize = options.chunkSize || null; // Computed dynamically per file size
-    this.concurrency = options.concurrency || 6; // 6 parallel chunk upload streams
+    this.chunkSize = options.chunkSize || null;
+    this.concurrency = options.concurrency || 8; // 8 parallel streams saturate uplink without proxy stalls
     this.transferId = null;
     this.totalChunks = 0;
     this.uploadedChunks = new Set();
     this.inFlightChunks = new Set();
+    this.inFlightBytes = new Map(); // chunkIndex -> bytes sent so far for silky live speed/progress
+    this.activeXhrs = new Map(); // chunkIndex -> XMLHttpRequest
+    this.chunkRetries = new Map(); // chunkIndex -> retry count
     this.state = 'IDLE'; // IDLE, UPLOADING, PAUSED, COMPLETED, ERROR
     this.isSimulatingOffline = false;
 
@@ -29,10 +33,10 @@ class ZenChunker {
     this.onError = options.onError || (() => {});
 
     // Metrics & Speed Smoothing
-    this.bytesUploaded = 0;
+    this.completedBytes = 0;
     this.lastSpeedCheckTime = Date.now();
     this.lastSpeedCheckBytes = 0;
-    this.currentSpeed = 0; // bytes per second
+    this.currentSpeed = 0;
     this.speedSamples = [];
     this.speedTimer = null;
 
@@ -40,33 +44,28 @@ class ZenChunker {
   }
 
   calculateOptimalChunkSize(fileSize) {
-    if (fileSize >= 3 * 1024 * 1024 * 1024) {
-      // 3GB+ (e.g. 5GB file): 32 MB chunks for minimum HTTP overhead
-      return 32 * 1024 * 1024;
-    } else if (fileSize >= 1 * 1024 * 1024 * 1024) {
-      // 1GB - 3GB: 20 MB chunks
-      return 20 * 1024 * 1024;
+    if (fileSize >= 1024 * 1024 * 1024) {
+      // 1GB+: 6 MB chunks (safe for mobile RAM + Render proxy + high concurrency)
+      return 6 * 1024 * 1024;
     } else if (fileSize >= 200 * 1024 * 1024) {
-      // 200MB - 1GB: 10 MB chunks
-      return 10 * 1024 * 1024;
-    } else if (fileSize >= 30 * 1024 * 1024) {
-      // 30MB - 200MB: 5 MB chunks
-      return 5 * 1024 * 1024;
+      // 200MB - 1GB: 4 MB chunks
+      return 4 * 1024 * 1024;
+    } else if (fileSize >= 20 * 1024 * 1024) {
+      // 20MB - 200MB: 2 MB chunks (rapid parallel pipeline + instant resume)
+      return 2 * 1024 * 1024;
     }
-    // Under 30MB: 2 MB chunks
-    return 2 * 1024 * 1024;
+    // Under 20MB: 1 MB chunks
+    return 1024 * 1024;
   }
 
   setupNetworkListeners() {
     window.addEventListener('offline', () => {
-      console.warn('[ZenChunker] Browser detected OFFLINE state!');
       if (this.state === 'UPLOADING') {
         this.pause('Internet connection lost. Auto-paused.');
       }
     });
 
     window.addEventListener('online', () => {
-      console.log('[ZenChunker] Browser detected ONLINE state!');
       if (this.state === 'PAUSED' && !this.isSimulatingOffline) {
         this.resume();
       }
@@ -78,36 +77,22 @@ class ZenChunker {
     this.onStateChange(this.state, reason);
   }
 
-  async calculateFileHash(file) {
+  async sha256Hex(arrayBuffer) {
     try {
-      // Calculate cryptographic SHA-256 hash over every single byte of the file
-      const sliceSize = 10 * 1024 * 1024; // 10MB stream buffer
-      const totalSlices = Math.ceil(file.size / sliceSize);
-      const sliceDigests = [];
-
-      for (let i = 0; i < totalSlices; i++) {
-        const start = i * sliceSize;
-        const end = Math.min(start + sliceSize, file.size);
-        const buffer = await file.slice(start, end).arrayBuffer();
-        const digest = await crypto.subtle.digest('SHA-256', buffer);
-        sliceDigests.push(new Uint8Array(digest));
-      }
-
-      if (sliceDigests.length === 1) {
-        return Array.from(sliceDigests[0]).map(b => b.toString(16).padStart(2, '0')).join('');
-      }
-
-      // Hash the concatenated slice digests to produce deterministic full-file root hash
-      const combined = new Uint8Array(sliceDigests.length * 32);
-      for (let i = 0; i < sliceDigests.length; i++) {
-        combined.set(sliceDigests[i], i * 32);
-      }
-      const rootBuffer = await crypto.subtle.digest('SHA-256', combined);
-      return Array.from(new Uint8Array(rootBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+      const digest = await crypto.subtle.digest('SHA-256', arrayBuffer);
+      return Array.from(new Uint8Array(digest))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
     } catch (e) {
-      console.error('Hash calculation error:', e);
-      return 'hash_uncalculated';
+      return '';
     }
+  }
+
+  getTotalUploadedBytes() {
+    let inflight = 0;
+    for (const val of this.inFlightBytes.values()) inflight += val;
+    const total = this.completedBytes + inflight;
+    return this.file ? Math.min(this.file.size, total) : total;
   }
 
   // Client-side authenticated AES-GCM encryption
@@ -147,7 +132,6 @@ class ZenChunker {
       const bytes = new Uint8Array(cleaned.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
       return await crypto.subtle.importKey('raw', bytes, { name: 'AES-GCM' }, true, ['encrypt', 'decrypt']);
     }
-    // If not a 64-char hex key, derive AES key from input using PBKDF2
     return await ZenChunker.deriveKeyFromPassword(cleaned);
   }
 
@@ -163,13 +147,12 @@ class ZenChunker {
     return frame;
   }
 
-  static async decryptFramedStream(combinedBuffer, key) {
+  static async decryptFramedStream(combinedBuffer, key, onChunk = null) {
     const data = new Uint8Array(combinedBuffer);
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const decryptedChunks = [];
     let offset = 0;
 
-    // Check if the stream starts with framed chunk structure
     if (data.length >= 28) {
       const firstLen = view.getUint32(0, false);
       if (firstLen > 12 && firstLen <= data.length - 4) {
@@ -190,8 +173,12 @@ class ZenChunker {
             offset += 4;
             const iv = data.subarray(offset, offset + 12);
             const cipher = data.subarray(offset + 12, offset + frameLen);
-            const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
-            decryptedChunks.push(new Uint8Array(plain));
+            const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher));
+            if (onChunk) {
+              await onChunk(plain);
+            } else {
+              decryptedChunks.push(plain);
+            }
             offset += frameLen;
           }
           return decryptedChunks;
@@ -199,11 +186,14 @@ class ZenChunker {
       }
     }
 
-    // Fallback: single buffer [12 bytes IV + ciphertext]
     const iv = data.subarray(0, 12);
     const cipher = data.subarray(12);
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
-    return [new Uint8Array(plain)];
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher));
+    if (onChunk) {
+      await onChunk(plain);
+      return [];
+    }
+    return [plain];
   }
 
   static async encryptBuffer(buffer, key) {
@@ -231,18 +221,19 @@ class ZenChunker {
   async initiate(file, metadata = {}) {
     this.file = file;
     this.chunkSize = this.options.chunkSize || this.calculateOptimalChunkSize(file.size);
-    this.concurrency = this.options.concurrency || (file.size > 1024 * 1024 * 1024 ? 6 : 4);
-    this.totalChunks = Math.ceil(file.size / this.chunkSize);
+    this.concurrency = this.options.concurrency || (file.size >= 20 * 1024 * 1024 ? 8 : 6);
+    this.totalChunks = Math.max(1, Math.ceil(file.size / this.chunkSize));
     this.uploadedChunks.clear();
     this.inFlightChunks.clear();
-    this.bytesUploaded = 0;
+    this.inFlightBytes.clear();
+    this.activeXhrs.clear();
+    this.chunkRetries.clear();
+    this.completedBytes = 0;
     this.lastSpeedCheckBytes = 0;
     this.lastSpeedCheckTime = Date.now();
     this.speedSamples = [];
 
-    const fileHash = await this.calculateFileHash(file);
-
-    // End-to-end client-side encryption (AES-GCM-256)
+    // Client-side AES-GCM-256 encryption key generation if requested
     this.isEncrypted = Boolean(metadata.e2ee);
     if (this.isEncrypted) {
       if (metadata.password) {
@@ -258,12 +249,13 @@ class ZenChunker {
       this.encryptionKeyHex = null;
     }
 
+    // Immediate session initialization (0ms blocking pre-hash delay)
     const payload = {
       fileName: file.name,
       fileSize: file.size,
       chunkSize: this.chunkSize,
       totalChunks: this.totalChunks,
-      fileHash,
+      fileHash: null, // Verified chunk-by-chunk in real time via X-Chunk-Hash
       isEncrypted: this.isEncrypted,
       senderId: metadata.senderId,
       recipientId: metadata.recipientId,
@@ -302,20 +294,21 @@ class ZenChunker {
       }
       const now = Date.now();
       const timeDelta = (now - this.lastSpeedCheckTime) / 1000;
-      if (timeDelta > 0) {
-        const bytesDelta = this.bytesUploaded - this.lastSpeedCheckBytes;
-        const instantSpeed = Math.max(0, bytesDelta / timeDelta);
+      const totalSent = this.getTotalUploadedBytes();
+      if (timeDelta >= 0.2) {
+        const bytesDelta = Math.max(0, totalSent - this.lastSpeedCheckBytes);
+        const instantSpeed = bytesDelta / timeDelta;
 
-        // Moving average of last 3 samples
         this.speedSamples.push(instantSpeed);
-        if (this.speedSamples.length > 3) this.speedSamples.shift();
+        if (this.speedSamples.length > 5) this.speedSamples.shift();
         const avgSpeed = this.speedSamples.reduce((a, b) => a + b, 0) / this.speedSamples.length;
 
         this.currentSpeed = avgSpeed;
-        this.lastSpeedCheckBytes = this.bytesUploaded;
+        this.lastSpeedCheckBytes = totalSent;
         this.lastSpeedCheckTime = now;
+        this.emitProgress();
       }
-    }, 800);
+    }, 300);
   }
 
   async checkServerStatus() {
@@ -324,13 +317,20 @@ class ZenChunker {
     if (!res.ok) throw new Error('Status check failed.');
     const data = await res.json();
 
-    // Sync uploaded chunks set with server confirmed chunks
     data.uploadedChunks.forEach(idx => this.uploadedChunks.add(idx));
+    let completed = 0;
+    for (const idx of this.uploadedChunks) {
+      const start = idx * this.chunkSize;
+      const end = Math.min(start + this.chunkSize, this.file.size);
+      completed += (end - start);
+    }
+    this.completedBytes = completed;
     return data;
   }
 
   startWorkerPool() {
-    const workersToStart = Math.min(this.concurrency, this.totalChunks - this.uploadedChunks.size);
+    const remaining = this.totalChunks - this.uploadedChunks.size;
+    const workersToStart = Math.min(this.concurrency, Math.max(1, remaining));
     for (let i = 0; i < workersToStart; i++) {
       this.runNextChunkWorker();
     }
@@ -339,7 +339,6 @@ class ZenChunker {
   async runNextChunkWorker() {
     if (this.state !== 'UPLOADING') return;
 
-    // Find next chunk index that is neither uploaded nor currently in flight
     let nextIndex = -1;
     for (let i = 0; i < this.totalChunks; i++) {
       if (!this.uploadedChunks.has(i) && !this.inFlightChunks.has(i)) {
@@ -349,38 +348,55 @@ class ZenChunker {
     }
 
     if (nextIndex === -1) {
-      // Check if all chunks completed
-      if (this.uploadedChunks.size === this.totalChunks) {
+      if (this.uploadedChunks.size === this.totalChunks && this.inFlightChunks.size === 0) {
         this.finalizeTransfer();
       }
       return;
     }
 
     this.inFlightChunks.add(nextIndex);
+    this.inFlightBytes.set(nextIndex, 0);
     this.onChunkStatus(nextIndex, 'uploading');
 
     try {
-      await this.uploadChunk(nextIndex);
+      const chunkLen = await this.uploadChunk(nextIndex);
       this.inFlightChunks.delete(nextIndex);
-      this.uploadedChunks.add(nextIndex);
+      this.inFlightBytes.delete(nextIndex);
+      this.activeXhrs.delete(nextIndex);
+
+      if (!this.uploadedChunks.has(nextIndex)) {
+        this.uploadedChunks.add(nextIndex);
+        this.completedBytes += chunkLen;
+      }
       this.onChunkStatus(nextIndex, 'done');
       this.emitProgress();
 
-      // Immediately schedule next chunk
       this.runNextChunkWorker();
     } catch (err) {
       this.inFlightChunks.delete(nextIndex);
+      this.inFlightBytes.delete(nextIndex);
+      this.activeXhrs.delete(nextIndex);
       this.onChunkStatus(nextIndex, 'error');
 
-      if (this.state === 'UPLOADING') {
-        console.warn(`Chunk ${nextIndex} upload error:`, err);
-        if (this.isSimulatingOffline || !navigator.onLine) {
-          this.pause('Connection dropped. Transfer safely paused.');
-        } else {
-          // Retry chunk after brief backoff
-          setTimeout(() => this.runNextChunkWorker(), 1500);
-        }
+      if (this.state !== 'UPLOADING') return;
+
+      console.warn(`Chunk ${nextIndex} upload error:`, err.message);
+      if (this.isSimulatingOffline || !navigator.onLine) {
+        this.pause('Connection dropped. Transfer safely paused.');
+        return;
       }
+
+      const retries = (this.chunkRetries.get(nextIndex) || 0) + 1;
+      this.chunkRetries.set(nextIndex, retries);
+      if (retries > 6) {
+        this.setState('ERROR', `Upload failed after retries on chunk ${nextIndex}: ${err.message}`);
+        if (this.speedTimer) clearInterval(this.speedTimer);
+        this.onError(`Upload failed: ${err.message}`);
+        return;
+      }
+
+      const delay = Math.min(4000, 400 * Math.pow(1.6, retries - 1));
+      setTimeout(() => this.runNextChunkWorker(), delay);
     }
   }
 
@@ -391,39 +407,70 @@ class ZenChunker {
 
     const start = index * this.chunkSize;
     const end = Math.min(start + this.chunkSize, this.file.size);
-    let chunkPayload = this.file.slice(start, end);
+    const rawLen = end - start;
+    const slice = this.file.slice(start, end);
 
-    // If client-side E2EE is active, encrypt the chunk before uploading
+    let payloadBlob = slice;
+    let payloadBuffer = null;
+
     if (this.isEncrypted && this.encryptionKey) {
-      const rawBuffer = await chunkPayload.arrayBuffer();
+      const rawBuffer = await slice.arrayBuffer();
       const encryptedBytes = await ZenChunker.encryptChunk(rawBuffer, this.encryptionKey);
-      chunkPayload = new Blob([encryptedBytes], { type: 'application/octet-stream' });
+      payloadBuffer = encryptedBytes.buffer;
+      payloadBlob = new Blob([encryptedBytes], { type: 'application/octet-stream' });
+    } else if (rawLen <= 8 * 1024 * 1024) {
+      payloadBuffer = await slice.arrayBuffer();
     }
 
-    const res = await fetch(`/api/transfer/${this.transferId}/chunk/${index}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-Chunk-Index': index.toString()
-      },
-      body: chunkPayload
+    const chunkHash = payloadBuffer ? await this.sha256Hex(payloadBuffer) : '';
+
+    await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      this.activeXhrs.set(index, xhr);
+
+      xhr.open('POST', `/api/transfer/${this.transferId}/chunk/${index}`, true);
+      xhr.timeout = 45000; // 45s per chunk prevents stalled sockets
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Chunk-Index', index.toString());
+      if (chunkHash) {
+        xhr.setRequestHeader('X-Chunk-Hash', chunkHash);
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && this.state === 'UPLOADING') {
+          const ratio = ev.total > 0 ? Math.min(1, ev.loaded / ev.total) : 0;
+          this.inFlightBytes.set(index, Math.round(rawLen * ratio));
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve();
+        } else {
+          reject(new Error(`Server status ${xhr.status}`));
+        }
+      };
+
+      xhr.onerror = () => reject(new Error('Network transport error'));
+      xhr.ontimeout = () => reject(new Error('Chunk upload timeout'));
+      xhr.onabort = () => reject(new Error('Aborted'));
+
+      xhr.send(payloadBuffer || payloadBlob);
     });
 
-    if (!res.ok) {
-      throw new Error(`Server returned status ${res.status}`);
-    }
-
-    this.bytesUploaded += (end - start);
+    return rawLen;
   }
 
   emitProgress() {
     const uploadedCount = this.uploadedChunks.size;
-    const percentage = Math.min(100, Math.round((uploadedCount / this.totalChunks) * 100));
+    const totalBytesSent = this.getTotalUploadedBytes();
+    const percentage = this.file && this.file.size > 0
+      ? Math.min(100, Math.round((totalBytesSent / this.file.size) * 100))
+      : 100;
 
-    // Calculate ETA
     let etaSeconds = 0;
-    if (this.currentSpeed > 0) {
-      const remainingBytes = Math.max(0, this.file.size - this.bytesUploaded);
+    if (this.currentSpeed > 0 && this.file) {
+      const remainingBytes = Math.max(0, this.file.size - totalBytesSent);
       etaSeconds = Math.max(0, Math.round(remainingBytes / this.currentSpeed));
     }
 
@@ -435,15 +482,20 @@ class ZenChunker {
       speedFormatted: this.formatSpeed(this.currentSpeed),
       etaSeconds,
       etaFormatted: this.formatETA(etaSeconds),
-      bytesUploaded: this.bytesUploaded,
-      totalBytes: this.file.size
+      bytesUploaded: totalBytesSent,
+      totalBytes: this.file ? this.file.size : 0
     });
   }
 
   pause(reason = 'Paused by user') {
     if (this.state === 'PAUSED') return;
     this.setState('PAUSED', reason);
+    for (const xhr of this.activeXhrs.values()) {
+      try { xhr.abort(); } catch (e) {}
+    }
+    this.activeXhrs.clear();
     this.inFlightChunks.clear();
+    this.inFlightBytes.clear();
   }
 
   async resume() {
@@ -451,10 +503,8 @@ class ZenChunker {
     this.setState('UPLOADING', 'Resuming transfer...');
 
     try {
-      const status = await this.checkServerStatus();
-      console.log(`[ZenChunker] Resumed! Server confirmed ${status.uploadedCount} of ${this.totalChunks} chunks.`);
-      
-      this.lastSpeedCheckBytes = this.bytesUploaded;
+      await this.checkServerStatus();
+      this.lastSpeedCheckBytes = this.getTotalUploadedBytes();
       this.lastSpeedCheckTime = Date.now();
       this.emitProgress();
       this.startWorkerPool();
@@ -475,12 +525,15 @@ class ZenChunker {
   }
 
   async finalizeTransfer() {
+    if (this.state === 'COMPLETED') return;
     this.setState('COMPLETED', 'All chunks sent. Assembling file...');
     if (this.speedTimer) clearInterval(this.speedTimer);
 
     try {
       const res = await fetch(`/api/transfer/${this.transferId}/complete`, {
-        method: 'POST'
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
       });
       const data = await res.json();
 

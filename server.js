@@ -10,7 +10,16 @@ const cors = require('cors');
 
 const app = express();
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+// Tune HTTP server for high-throughput multi-GB chunked transfers (zero premature socket/request drops)
+server.requestTimeout = 0;
+server.headersTimeout = 0;
+server.keepAliveTimeout = 65000;
+
+const wss = new WebSocket.Server({
+  server,
+  perMessageDeflate: false, // Disable compression overhead for faster WebSocket frame delivery
+  maxPayload: 64 * 1024 * 1024
+});
 
 const PORT = process.env.PORT || 3000;
 const ROOT_DIR = (process.pkg && process.execPath) ? path.dirname(process.execPath) : __dirname;
@@ -362,6 +371,166 @@ function getMimeType(fileName, fallback = 'application/octet-stream') {
   return mimeMap[ext] || fallback;
 }
 
+const CLOUD_PART_SIZE = 32 * 1024 * 1024; // 32MB cloud segments bypass Supabase 50MB single-object cap & keep RAM low
+
+function buildCloudPartsFromMeta(filePathCol) {
+  if (!filePathCol || !filePathCol.startsWith('multipart:')) return null;
+  // Format: multipart:<transferId>:<partCount>:<partSize>:<fileName>
+  const parts = filePathCol.split(':');
+  const tId = parts[1];
+  const count = parseInt(parts[2], 10);
+  const partSize = parseInt(parts[3], 10) || CLOUD_PART_SIZE;
+  if (!tId || !count || count <= 0 || !supabase) return null;
+
+  const list = [];
+  for (let i = 0; i < count; i++) {
+    const segPath = `${tId}/part_${i}`;
+    const { data: urlData } = supabase.storage
+      .from('shareboxzen-files')
+      .getPublicUrl(segPath);
+    if (urlData && urlData.publicUrl) {
+      list.push({ index: i, url: urlData.publicUrl, partSize });
+    }
+  }
+  return list.length === count ? list : null;
+}
+
+function hydrateCloudTransferRow(ct) {
+  const realMime = getMimeType(ct.file_name, ct.file_type);
+  const cloudParts = buildCloudPartsFromMeta(ct.file_path);
+  let cloudUrl = null;
+  if (!cloudParts && ct.file_path && supabase) {
+    const { data: urlData } = supabase.storage
+      .from('shareboxzen-files')
+      .getPublicUrl(ct.file_path);
+    cloudUrl = urlData ? urlData.publicUrl : null;
+  }
+
+  return {
+    id: ct.id,
+    fileName: ct.file_name,
+    fileSize: ct.file_size,
+    fileType: realMime,
+    status: ct.status || 'COMPLETED',
+    cloudUrl,
+    cloudParts,
+    hasPassword: Boolean(ct.has_password),
+    passwordHash: ct.password_hash,
+    shareToken: ct.share_token,
+    isPublic: Boolean(ct.is_public),
+    isRevoked: Boolean(ct.is_revoked),
+    senderId: ct.sender_id,
+    recipientId: ct.recipient_id,
+    createdAt: ct.created_at,
+    downloadCount: ct.download_count || 0
+  };
+}
+
+// Non-blocking background sync to Supabase Storage (supports multi-GB files via 32MB cloud segments)
+async function syncTransferToCloudInBackground(transferId) {
+  if (!supabase) return;
+  const db = loadDB();
+  const transfer = db.transfers[transferId];
+  if (!transfer || !transfer.completedFilePath || !fs.existsSync(transfer.completedFilePath)) return;
+
+  const filePath = transfer.completedFilePath;
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const realMime = getMimeType(transfer.fileName, transfer.fileType);
+  transfer.fileType = realMime;
+
+  try {
+    if (fileSize <= 45 * 1024 * 1024) {
+      // Single-object upload streamed in one slice (<= 45MB stays well under Supabase 50MB cap & Render RAM)
+      const storagePath = `${transferId}/${transfer.fileName}`;
+      const stream = fs.createReadStream(filePath);
+      const { error: sErr } = await supabase.storage
+        .from('shareboxzen-files')
+        .upload(storagePath, stream, {
+          contentType: realMime,
+          duplex: 'half',
+          upsert: true
+        });
+
+      if (!sErr) {
+        const { data: urlData } = supabase.storage
+          .from('shareboxzen-files')
+          .getPublicUrl(storagePath);
+        transfer.cloudUrl = urlData ? urlData.publicUrl : null;
+        await supabase.from('transfers').upsert({
+          id: transfer.id,
+          file_name: transfer.fileName,
+          file_size: transfer.fileSize,
+          file_type: realMime,
+          file_path: storagePath,
+          share_token: transfer.shareToken,
+          is_public: Boolean(transfer.isPublic),
+          has_password: Boolean(transfer.hasPassword),
+          password_hash: transfer.passwordHash || null,
+          status: 'COMPLETED',
+          is_revoked: false
+        });
+        saveDB(db, false);
+        console.log(`[Supabase] File synced cleanly (${(fileSize / (1024 * 1024)).toFixed(1)} MB): ${transfer.cloudUrl}`);
+      } else {
+        console.warn('[Supabase] Storage single sync warning:', sErr.message);
+      }
+    } else {
+      // Large file (> 45MB): upload in 32MB segments using bounded streaming (zero OOM crash, bypasses 50MB single-file cap)
+      const partCount = Math.ceil(fileSize / CLOUD_PART_SIZE);
+      const cloudParts = [];
+      let allPartsOk = true;
+
+      for (let i = 0; i < partCount; i++) {
+        const start = i * CLOUD_PART_SIZE;
+        const end = Math.min(start + CLOUD_PART_SIZE - 1, fileSize - 1);
+        const segPath = `${transferId}/part_${i}`;
+        const partStream = fs.createReadStream(filePath, { start, end });
+
+        const { error: pErr } = await supabase.storage
+          .from('shareboxzen-files')
+          .upload(segPath, partStream, {
+            contentType: 'application/octet-stream',
+            duplex: 'half',
+            upsert: true
+          });
+
+        if (pErr) {
+          console.warn(`[Supabase] Part ${i}/${partCount} upload warning:`, pErr.message);
+          allPartsOk = false;
+          break;
+        }
+        const { data: urlData } = supabase.storage
+          .from('shareboxzen-files')
+          .getPublicUrl(segPath);
+        cloudParts.push({ index: i, url: urlData ? urlData.publicUrl : null, partSize: CLOUD_PART_SIZE });
+      }
+
+      if (allPartsOk && cloudParts.length === partCount) {
+        transfer.cloudParts = cloudParts;
+        const encodedMeta = `multipart:${transferId}:${partCount}:${CLOUD_PART_SIZE}:${transfer.fileName}`;
+        await supabase.from('transfers').upsert({
+          id: transfer.id,
+          file_name: transfer.fileName,
+          file_size: transfer.fileSize,
+          file_type: realMime,
+          file_path: encodedMeta,
+          share_token: transfer.shareToken,
+          is_public: Boolean(transfer.isPublic),
+          has_password: Boolean(transfer.hasPassword),
+          password_hash: transfer.passwordHash || null,
+          status: 'COMPLETED',
+          is_revoked: false
+        });
+        saveDB(db, false);
+        console.log(`[Supabase] Large multi-part file synced (${partCount} x 32MB parts) for ${transfer.fileName}`);
+      }
+    }
+  } catch (cloudErr) {
+    console.warn('[Supabase] Background cloud sync error:', cloudErr.message);
+  }
+}
+
 // Restore & Merge Transfers from Persistent Supabase Cloud Database
 async function loadTransfersFromCloud() {
   if (!supabase) return;
@@ -379,29 +548,8 @@ async function loadTransfersFromCloud() {
       db.shareLinks = db.shareLinks || {};
 
       cloudList.forEach(ct => {
-        const { data: urlData } = supabase.storage
-          .from('shareboxzen-files')
-          .getPublicUrl(ct.file_path);
-
-        const realMime = getMimeType(ct.file_name, ct.file_type);
-
-        db.transfers[ct.id] = {
-          id: ct.id,
-          fileName: ct.file_name,
-          fileSize: ct.file_size,
-          fileType: realMime,
-          status: ct.status || 'COMPLETED',
-          cloudUrl: urlData ? urlData.publicUrl : null,
-          hasPassword: Boolean(ct.has_password),
-          passwordHash: ct.password_hash,
-          shareToken: ct.share_token,
-          isPublic: Boolean(ct.is_public),
-          isRevoked: Boolean(ct.is_revoked),
-          senderId: ct.sender_id,
-          recipientId: ct.recipient_id,
-          createdAt: ct.created_at,
-          downloadCount: ct.download_count || 0
-        };
+        const hydrated = hydrateCloudTransferRow(ct);
+        db.transfers[ct.id] = { ...(db.transfers[ct.id] || {}), ...hydrated };
         if (ct.share_token) {
           db.shareLinks[ct.share_token] = ct.id;
         }
@@ -429,29 +577,7 @@ async function getTransferRecord(db, id) {
         .maybeSingle();
 
       if (ct && !error) {
-        const { data: urlData } = supabase.storage
-          .from('shareboxzen-files')
-          .getPublicUrl(ct.file_path);
-
-        const realMime = getMimeType(ct.file_name, ct.file_type);
-
-        transfer = {
-          id: ct.id,
-          fileName: ct.file_name,
-          fileSize: ct.file_size,
-          fileType: realMime,
-          status: ct.status || 'COMPLETED',
-          cloudUrl: urlData ? urlData.publicUrl : null,
-          hasPassword: Boolean(ct.has_password),
-          passwordHash: ct.password_hash,
-          shareToken: ct.share_token,
-          isPublic: Boolean(ct.is_public),
-          isRevoked: Boolean(ct.is_revoked),
-          senderId: ct.sender_id,
-          recipientId: ct.recipient_id,
-          createdAt: ct.created_at,
-          downloadCount: ct.download_count || 0
-        };
+        transfer = hydrateCloudTransferRow(ct);
         db.transfers[id] = transfer;
         if (transfer.shareToken) {
           db.shareLinks = db.shareLinks || {};
@@ -464,8 +590,8 @@ async function getTransferRecord(db, id) {
     }
   }
 
-  // Ensure cloudUrl is valid
-  if (transfer && !transfer.cloudUrl && supabase) {
+  // Ensure cloudUrl is valid for smaller single-object files
+  if (transfer && !transfer.cloudUrl && !transfer.cloudParts && (!transfer.fileSize || transfer.fileSize <= 45 * 1024 * 1024) && supabase) {
     try {
       const storagePath = `${id}/${transfer.fileName}`;
       const { data: urlData } = supabase.storage
@@ -1504,10 +1630,13 @@ app.get('/api/transfer/:id/status', async (req, res) => {
   });
 });
 
-// 3. Receive individual chunk stream (High-Throughput Buffered Stream)
+// 3. Receive individual chunk stream (Atomic Write + Streaming SHA-256 Chunk Verification)
 app.post('/api/transfer/:id/chunk/:index', (req, res) => {
   const { id, index } = req.params;
   const chunkIndex = parseInt(index, 10);
+  if (isNaN(chunkIndex) || chunkIndex < 0) {
+    return res.status(400).json({ error: 'Invalid chunk index.' });
+  }
 
   const db = loadDB();
   const transfer = db.transfers[id];
@@ -1515,16 +1644,51 @@ app.post('/api/transfer/:id/chunk/:index', (req, res) => {
     return res.status(404).json({ error: 'Transfer session not found.' });
   }
 
-  const chunkPath = path.join(CHUNKS_DIR, id, `${chunkIndex}.chunk`);
-  const writeStream = fs.createWriteStream(chunkPath, { highWaterMark: 4 * 1024 * 1024 });
+  const chunkDir = path.join(CHUNKS_DIR, id);
+  if (!fs.existsSync(chunkDir)) fs.mkdirSync(chunkDir, { recursive: true });
+
+  const partPath = path.join(chunkDir, `${chunkIndex}.chunk.part`);
+  const chunkPath = path.join(chunkDir, `${chunkIndex}.chunk`);
+  const expectedHash = (req.headers['x-chunk-hash'] || '').toString().trim().toLowerCase();
+  const chunkHasher = expectedHash ? crypto.createHash('sha256') : null;
+  let bytesReceived = 0;
+  let aborted = false;
+
+  const writeStream = fs.createWriteStream(partPath, { highWaterMark: 4 * 1024 * 1024 });
+
+  req.on('data', (chunk) => {
+    bytesReceived += chunk.length;
+    if (chunkHasher) chunkHasher.update(chunk);
+  });
+
+  req.on('aborted', () => {
+    aborted = true;
+    writeStream.destroy();
+    fs.unlink(partPath, () => {});
+  });
 
   req.pipe(writeStream);
 
   writeStream.on('finish', () => {
-    // Add to uploaded chunks if not already present
+    if (aborted) return;
+
+    if (chunkHasher && expectedHash) {
+      const actualHash = chunkHasher.digest('hex').toLowerCase();
+      if (actualHash !== expectedHash) {
+        fs.unlink(partPath, () => {});
+        return res.status(400).json({ error: `Chunk ${chunkIndex} checksum mismatch. Retrying.` });
+      }
+    }
+
+    try {
+      fs.renameSync(partPath, chunkPath);
+    } catch (renameErr) {
+      console.error(`Rename error for chunk ${chunkIndex}:`, renameErr);
+      return res.status(500).json({ error: 'Failed to commit chunk.' });
+    }
+
     if (!transfer.uploadedChunks.includes(chunkIndex)) {
       transfer.uploadedChunks.push(chunkIndex);
-      // High-performance debounced save (avoids synchronous disk lock on each chunk)
       saveDB(db, false);
     }
 
@@ -1532,14 +1696,18 @@ app.post('/api/transfer/:id/chunk/:index', (req, res) => {
       success: true,
       transferId: id,
       chunkIndex,
+      bytesReceived,
       uploadedCount: transfer.uploadedChunks.length,
       totalChunks: transfer.totalChunks
     });
   });
 
   writeStream.on('error', (err) => {
-    console.error(`Error saving chunk ${chunkIndex} for transfer ${id}:`, err);
-    res.status(500).json({ error: 'Failed to write chunk to storage.' });
+    fs.unlink(partPath, () => {});
+    if (!aborted && !res.headersSent) {
+      console.error(`Error saving chunk ${chunkIndex} for transfer ${id}:`, err);
+      res.status(500).json({ error: 'Failed to write chunk to storage.' });
+    }
   });
 });
 
@@ -1572,10 +1740,10 @@ app.post('/api/transfer/:id/complete', async (req, res) => {
 
     for (let i = 0; i < transfer.totalChunks; i++) {
       const chunkPath = path.join(transferChunkDir, `${i}.chunk`);
-      
+
       // Stream chunk through crypto hash and into destination file with backpressure flow control
       await new Promise((resolve, reject) => {
-        const inStream = fs.createReadStream(chunkPath, { highWaterMark: 2 * 1024 * 1024 });
+        const inStream = fs.createReadStream(chunkPath, { highWaterMark: 4 * 1024 * 1024 });
         inStream.on('data', (chunk) => {
           hash.update(chunk);
           if (!outStream.write(chunk)) {
@@ -1592,66 +1760,37 @@ app.post('/api/transfer/:id/complete', async (req, res) => {
     }
 
     outStream.end();
-
     await new Promise((resolve) => outStream.on('finish', resolve));
 
     // Remove chunk directory
     try { fs.rmdirSync(transferChunkDir); } catch (e) {}
 
     const calculatedSha256 = hash.digest('hex');
+    const realMime = getMimeType(transfer.fileName, transfer.fileType);
     transfer.status = 'COMPLETED';
+    transfer.fileType = realMime;
     transfer.calculatedHash = calculatedSha256;
     transfer.completedFilePath = completedFilePath;
     transfer.completedAt = new Date().toISOString();
 
-    const integrityVerified = transfer.fileHash ? (transfer.fileHash.toLowerCase() === calculatedSha256.toLowerCase()) : true;
+    const clientHash = (req.body && req.body.fileHash) ? req.body.fileHash : transfer.fileHash;
+    if (req.body && req.body.fileHash && !transfer.fileHash) {
+      transfer.fileHash = req.body.fileHash;
+    }
+    const integrityVerified = clientHash ? (clientHash.toLowerCase() === calculatedSha256.toLowerCase()) : true;
     transfer.integrityVerified = integrityVerified;
+    saveDB(db, true);
 
-    // Sync with Supabase Cloud Storage & PostgreSQL
+    // For files <= 20MB sync synchronously (<1s); for large MB/GB files return immediately and replicate 32MB segments in background
     if (supabase) {
-      try {
-        const fileBuffer = fs.readFileSync(completedFilePath);
-        const storagePath = `${id}/${transfer.fileName}`;
-        const realMime = getMimeType(transfer.fileName, transfer.fileType);
-        transfer.fileType = realMime;
-
-        const { data: sUpload, error: sErr } = await supabase.storage
-          .from('shareboxzen-files')
-          .upload(storagePath, fileBuffer, {
-            contentType: realMime,
-            upsert: true
-          });
-
-        if (!sErr) {
-          const { data: urlData } = supabase.storage
-            .from('shareboxzen-files')
-            .getPublicUrl(storagePath);
-
-          transfer.cloudUrl = urlData ? urlData.publicUrl : null;
-          console.log(`[Supabase] File synced to cloud storage: ${transfer.cloudUrl}`);
-
-          await supabase.from('transfers').upsert({
-            id: transfer.id,
-            file_name: transfer.fileName,
-            file_size: transfer.fileSize,
-            file_type: realMime,
-            file_path: storagePath,
-            share_token: transfer.shareToken,
-            is_public: Boolean(transfer.isPublic),
-            has_password: Boolean(transfer.hasPassword),
-            password_hash: transfer.passwordHash || null,
-            status: 'COMPLETED',
-            is_revoked: false
-          });
-        } else {
-          console.warn('[Supabase] Storage sync warning:', sErr.message);
-        }
-      } catch (cloudErr) {
-        console.warn('[Supabase] Cloud sync error:', cloudErr.message);
+      if (transfer.fileSize <= 20 * 1024 * 1024) {
+        await syncTransferToCloudInBackground(id);
+      } else {
+        setImmediate(() => {
+          syncTransferToCloudInBackground(id).catch(e => console.warn('[Supabase] Async replication warning:', e.message));
+        });
       }
     }
-
-    saveDB(db, true); // Immediate sync upon completion
 
     res.json({
       success: true,
@@ -1767,8 +1906,42 @@ app.get('/api/transfer/:id/download', async (req, res) => {
   transfer.downloadCount = (transfer.downloadCount || 0) + 1;
   saveDB(db);
 
-  // If cloud storage URL exists, redirect directly to Supabase CDN for instant worldwide download!
-  // Appending ?download= forces Supabase Storage to return Content-Disposition: attachment; filename=...
+  const range = req.headers.range;
+  const contentType = getMimeType(transfer.fileName, transfer.fileType);
+  const filePath = transfer.completedFilePath;
+
+  // 1. Fastest Path: Local SSD Streaming (zero network hops, HTTP 206 Range + 4MB highWaterMark)
+  if (filePath && fs.existsSync(filePath)) {
+    const stat = fs.statSync(filePath);
+    const fileSize = stat.size;
+
+    if (range) {
+      const parts = range.replace(/bytes=/, "").split("-");
+      const start = parseInt(parts[0], 10) || 0;
+      const end = parts[1] ? Math.min(parseInt(parts[1], 10), fileSize - 1) : fileSize - 1;
+      const chunksize = (end - start) + 1;
+      const fileStream = fs.createReadStream(filePath, { start, end, highWaterMark: 4 * 1024 * 1024 });
+
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunksize,
+        'Content-Type': contentType,
+        'Content-Disposition': `attachment; filename="${encodeURIComponent(transfer.fileName)}"`
+      });
+      return fileStream.pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Content-Type': contentType,
+        'Content-Disposition': `attachment; filename="${encodeURIComponent(transfer.fileName)}"`,
+        'Accept-Ranges': 'bytes'
+      });
+      return fs.createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 }).pipe(res);
+    }
+  }
+
+  // 2. Single-Object Supabase CDN Redirect (after Render restart for <= 45MB files)
   if (transfer.cloudUrl) {
     const redirectUrl = transfer.cloudUrl.includes('?')
       ? `${transfer.cloudUrl}&download=${encodeURIComponent(transfer.fileName)}`
@@ -1776,41 +1949,72 @@ app.get('/api/transfer/:id/download', async (req, res) => {
     return res.redirect(redirectUrl);
   }
 
-  const filePath = transfer.completedFilePath;
-  if (!filePath || !fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'Physical file is missing from storage.' });
+  // 3. Multi-Part Cloud Stream (after Render restart for large >45MB / multi-GB files)
+  if (transfer.cloudParts && transfer.cloudParts.length > 0 && transfer.fileSize > 0) {
+    const fileSize = Number(transfer.fileSize);
+    let start = 0;
+    let end = fileSize - 1;
+
+    if (range) {
+      const parts = range.replace(/bytes=/, "").split("-");
+      start = parseInt(parts[0], 10) || 0;
+      end = parts[1] ? Math.min(parseInt(parts[1], 10), fileSize - 1) : fileSize - 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': (end - start) + 1,
+        'Content-Type': contentType,
+        'Content-Disposition': `attachment; filename="${encodeURIComponent(transfer.fileName)}"`
+      });
+    } else {
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Content-Type': contentType,
+        'Content-Disposition': `attachment; filename="${encodeURIComponent(transfer.fileName)}"`,
+        'Accept-Ranges': 'bytes'
+      });
+    }
+
+    try {
+      const partSize = transfer.cloudParts[0].partSize || CLOUD_PART_SIZE;
+      const { Readable } = require('stream');
+
+      for (const part of transfer.cloudParts) {
+        const partStart = part.index * partSize;
+        const partEnd = Math.min(partStart + partSize - 1, fileSize - 1);
+        if (partEnd < start || partStart > end) continue;
+
+        const sliceStart = Math.max(0, start - partStart);
+        const sliceEnd = Math.min(partEnd - partStart, end - partStart);
+        const partResp = await fetch(part.url, {
+          headers: { Range: `bytes=${sliceStart}-${sliceEnd}` }
+        });
+        if (!partResp.ok) {
+          throw new Error(`Upstream cloud segment ${part.index} returned ${partResp.status}`);
+        }
+        const nodeStream = Readable.fromWeb(partResp.body);
+        await new Promise((resolve, reject) => {
+          nodeStream.on('data', (chunk) => {
+            if (!res.write(chunk)) {
+              nodeStream.pause();
+              res.once('drain', () => nodeStream.resume());
+            }
+          });
+          nodeStream.on('end', resolve);
+          nodeStream.on('error', reject);
+        });
+      }
+      return res.end();
+    } catch (streamErr) {
+      console.error(`Cloud multi-part stream error for ${id}:`, streamErr);
+      if (!res.headersSent) {
+        return res.status(502).json({ error: 'Cloud segment stream failed.' });
+      }
+      return res.end();
+    }
   }
 
-  const stat = fs.statSync(filePath);
-  const fileSize = stat.size;
-  const range = req.headers.range;
-  const contentType = getMimeType(transfer.fileName, transfer.fileType);
-
-  // Support Resumable Multi-GB Downloads with HTTP 206 Partial Content
-  if (range) {
-    const parts = range.replace(/bytes=/, "").split("-");
-    const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-    const chunksize = (end - start) + 1;
-    const fileStream = fs.createReadStream(filePath, { start, end });
-
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': chunksize,
-      'Content-Type': contentType,
-      'Content-Disposition': `attachment; filename="${encodeURIComponent(transfer.fileName)}"`
-    });
-    fileStream.pipe(res);
-  } else {
-    res.writeHead(200, {
-      'Content-Length': fileSize,
-      'Content-Type': contentType,
-      'Content-Disposition': `attachment; filename="${encodeURIComponent(transfer.fileName)}"`,
-      'Accept-Ranges': 'bytes'
-    });
-    fs.createReadStream(filePath).pipe(res);
-  }
+  return res.status(404).json({ error: 'Physical file is missing from storage.' });
 });
 
 // Resolve Share Link
@@ -1878,9 +2082,12 @@ app.get('/api/transfers/history', optionalAuth, (req, res) => {
   const email = req.user ? req.user.email : (req.query.email || null);
 
   const allTransfers = Object.values(db.transfers);
+  const isTransferFileAvailable = (t) => Boolean(
+    (t.cloudUrl || (t.cloudParts && t.cloudParts.length > 0) || (t.completedFilePath && fs.existsSync(t.completedFilePath))) && !t.fileDeleted
+  );
 
   const enrichTransfer = (t) => {
-    const fileAvailable = Boolean((t.cloudUrl || (t.completedFilePath && fs.existsSync(t.completedFilePath))) && !t.fileDeleted);
+    const fileAvailable = isTransferFileAvailable(t);
     return {
       id: t.id,
       fileName: t.fileName,
@@ -1964,7 +2171,7 @@ app.get('/api/transfers/incoming', optionalAuth, (req, res) => {
       status: t.status,
       hasPassword: t.hasPassword,
       accepted: Boolean(t.accepted),
-      fileAvailable: Boolean((t.cloudUrl || (t.completedFilePath && fs.existsSync(t.completedFilePath))) && !t.fileDeleted)
+      fileAvailable: Boolean((t.cloudUrl || (t.cloudParts && t.cloudParts.length > 0) || (t.completedFilePath && fs.existsSync(t.completedFilePath))) && !t.fileDeleted)
     }))
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 

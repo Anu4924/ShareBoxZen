@@ -40,12 +40,19 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -193,6 +200,123 @@ public class MainActivity extends Activity implements DownloadListener {
         }
     }
 
+    public static class NativeSaveSession {
+        public BufferedOutputStream bos;
+        public Uri savedUri;
+        public File legacyFile;
+        public String fileName;
+        public String cleanMime;
+        public boolean isImageOrVideo;
+    }
+
+    public static NativeSaveSession openMediaStoreSession(MainActivity activity, String fileName, String mimeType) throws Exception {
+        String cleanMime = resolveMimeType(fileName, mimeType);
+        boolean isImage = cleanMime.startsWith("image/");
+        boolean isVideo = cleanMime.startsWith("video/");
+
+        NativeSaveSession session = new NativeSaveSession();
+        session.fileName = fileName;
+        session.cleanMime = cleanMime;
+        session.isImageOrVideo = isImage || isVideo;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = activity.getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, cleanMime);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+            Uri collectionUri;
+            if (isImage) {
+                values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ShareBoxZen");
+                collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            } else if (isVideo) {
+                values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ShareBoxZen");
+                collectionUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+            } else {
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ShareBoxZen");
+                collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+            }
+
+            Uri savedUri = resolver.insert(collectionUri, values);
+            if (savedUri == null) throw new Exception("MediaStore insert failed");
+            OutputStream rawOs = resolver.openOutputStream(savedUri);
+            if (rawOs == null) throw new Exception("Unable to open destination stream");
+            session.savedUri = savedUri;
+            session.bos = new BufferedOutputStream(rawOs, 262144);
+        } else {
+            File targetDir;
+            if (isImage) {
+                targetDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "ShareBoxZen");
+            } else if (isVideo) {
+                targetDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "ShareBoxZen");
+            } else {
+                targetDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ShareBoxZen");
+            }
+            if (!targetDir.exists()) targetDir.mkdirs();
+
+            File targetFile = new File(targetDir, fileName);
+            session.legacyFile = targetFile;
+            session.savedUri = Uri.fromFile(targetFile);
+            session.bos = new BufferedOutputStream(new FileOutputStream(targetFile), 262144);
+        }
+        return session;
+    }
+
+    public static void finalizeMediaStoreSession(MainActivity activity, NativeSaveSession session) throws Exception {
+        if (session == null) return;
+        if (session.bos != null) {
+            session.bos.flush();
+            session.bos.close();
+            session.bos = null;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && session.savedUri != null) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            activity.getContentResolver().update(session.savedUri, values, null, null);
+        } else if (session.legacyFile != null) {
+            MediaScannerConnection.scanFile(activity, new String[]{session.legacyFile.getAbsolutePath()}, new String[]{session.cleanMime}, null);
+        }
+    }
+
+    public static class ToastAndOpenTask implements Runnable {
+        private final MainActivity activity;
+        private final NativeSaveSession session;
+
+        public ToastAndOpenTask(MainActivity activity, NativeSaveSession session) {
+            this.activity = activity;
+            this.session = session;
+        }
+
+        @Override
+        public void run() {
+            if (session.savedUri != null) {
+                activity.setLastSavedFile(session.savedUri, session.cleanMime, session.fileName);
+                activity.openFile(session.savedUri, session.cleanMime, session.fileName);
+            }
+            if (session.isImageOrVideo) {
+                Toast.makeText(activity, "✓ Saved to Albums/Gallery: " + session.fileName, Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(activity, "✓ Saved to My Files / Downloads: " + session.fileName, Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    public static class ToastMessageTask implements Runnable {
+        private final MainActivity activity;
+        private final String message;
+
+        public ToastMessageTask(MainActivity activity, String message) {
+            this.activity = activity;
+            this.message = message;
+        }
+
+        @Override
+        public void run() {
+            Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
+        }
+    }
+
     public static class SaveFileTask implements Runnable {
         private final MainActivity activity;
         private final String base64Data;
@@ -210,104 +334,186 @@ public class MainActivity extends Activity implements DownloadListener {
         public void run() {
             try {
                 byte[] fileBytes = Base64.decode(base64Data, Base64.DEFAULT);
-                String cleanMime = resolveMimeType(fileName, mimeType);
-                boolean isImage = cleanMime.startsWith("image/");
-                boolean isVideo = cleanMime.startsWith("video/");
-
-                Uri finalSavedUri = null;
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ContentResolver resolver = activity.getContentResolver();
-                    ContentValues values = new ContentValues();
-                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
-                    values.put(MediaStore.MediaColumns.MIME_TYPE, cleanMime);
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-
-                    Uri collectionUri;
-                    if (isImage) {
-                        values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ShareBoxZen");
-                        collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-                    } else if (isVideo) {
-                        values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ShareBoxZen");
-                        collectionUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-                    } else {
-                        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ShareBoxZen");
-                        collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-                    }
-
-                    Uri savedUri = resolver.insert(collectionUri, values);
-                    if (savedUri != null) {
-                        OutputStream os = resolver.openOutputStream(savedUri);
-                        if (os != null) {
-                            try {
-                                os.write(fileBytes);
-                            } finally {
-                                os.close();
-                            }
-                        }
-                        values.clear();
-                        values.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                        resolver.update(savedUri, values, null, null);
-                        finalSavedUri = savedUri;
-                    }
-                } else {
-                    File targetDir;
-                    if (isImage) {
-                        targetDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "ShareBoxZen");
-                    } else if (isVideo) {
-                        targetDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "ShareBoxZen");
-                    } else {
-                        targetDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ShareBoxZen");
-                    }
-                    if (!targetDir.exists()) targetDir.mkdirs();
-
-                    File targetFile = new File(targetDir, fileName);
-                    FileOutputStream fos = new FileOutputStream(targetFile);
-                    try {
-                        fos.write(fileBytes);
-                    } finally {
-                        fos.close();
-                    }
-                    MediaScannerConnection.scanFile(activity, new String[]{targetFile.getAbsolutePath()}, new String[]{cleanMime}, null);
-                    finalSavedUri = Uri.fromFile(targetFile);
-                }
-
-                if (finalSavedUri != null) {
-                    activity.setLastSavedFile(finalSavedUri, cleanMime, fileName);
-                    activity.openFile(finalSavedUri, cleanMime, fileName);
-                }
-
-                if (isImage || isVideo) {
-                    Toast.makeText(activity, "✓ Saved to Albums/Gallery: " + fileName, Toast.LENGTH_LONG).show();
-                } else {
-                    Toast.makeText(activity, "✓ Saved to My Files / Downloads: " + fileName, Toast.LENGTH_LONG).show();
-                }
+                NativeSaveSession session = openMediaStoreSession(activity, fileName, mimeType);
+                session.bos.write(fileBytes);
+                finalizeMediaStoreSession(activity, session);
+                activity.runOnUiThread(new ToastAndOpenTask(activity, session));
             } catch (Exception e) {
-                Toast.makeText(activity, "Save failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                activity.runOnUiThread(new ToastMessageTask(activity, "Save failed: " + e.getMessage()));
             }
         }
     }
 
-    public static class DownloadUrlTask implements Runnable {
+    public static class BeginSaveTask implements Runnable {
         private final MainActivity activity;
-        private final String url;
+        private final ConcurrentHashMap<String, NativeSaveSession> sessions;
+        private final String id;
         private final String fileName;
         private final String mimeType;
 
-        public DownloadUrlTask(MainActivity activity, String url, String fileName, String mimeType) {
+        public BeginSaveTask(MainActivity activity, ConcurrentHashMap<String, NativeSaveSession> sessions, String id, String fileName, String mimeType) {
             this.activity = activity;
-            this.url = url;
+            this.sessions = sessions;
+            this.id = id;
             this.fileName = fileName;
             this.mimeType = mimeType;
         }
 
         @Override
         public void run() {
-            String targetUrl = url;
-            if (targetUrl != null && targetUrl.startsWith("/")) {
-                targetUrl = "https://shareboxzen.onrender.com" + targetUrl;
+            try {
+                NativeSaveSession session = openMediaStoreSession(activity, fileName, mimeType);
+                sessions.put(id, session);
+            } catch (Exception e) {
+                activity.runOnUiThread(new ToastMessageTask(activity, "Stream init failed: " + e.getMessage()));
             }
-            activity.enqueueDownload(targetUrl, null, null, mimeType, fileName);
+        }
+    }
+
+    public static class AppendSaveTask implements Runnable {
+        private final ConcurrentHashMap<String, NativeSaveSession> sessions;
+        private final String id;
+        private final String base64Chunk;
+
+        public AppendSaveTask(ConcurrentHashMap<String, NativeSaveSession> sessions, String id, String base64Chunk) {
+            this.sessions = sessions;
+            this.id = id;
+            this.base64Chunk = base64Chunk;
+        }
+
+        @Override
+        public void run() {
+            NativeSaveSession session = sessions.get(id);
+            if (session == null || session.bos == null) return;
+            try {
+                byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                session.bos.write(bytes);
+            } catch (Exception e) {
+                Log.e("ShareBoxZen", "Chunk write error: " + e.getMessage());
+            }
+        }
+    }
+
+    public static class FinishSaveTask implements Runnable {
+        private final MainActivity activity;
+        private final ConcurrentHashMap<String, NativeSaveSession> sessions;
+        private final String id;
+
+        public FinishSaveTask(MainActivity activity, ConcurrentHashMap<String, NativeSaveSession> sessions, String id) {
+            this.activity = activity;
+            this.sessions = sessions;
+            this.id = id;
+        }
+
+        @Override
+        public void run() {
+            NativeSaveSession session = sessions.remove(id);
+            if (session == null) return;
+            try {
+                finalizeMediaStoreSession(activity, session);
+                activity.runOnUiThread(new ToastAndOpenTask(activity, session));
+            } catch (Exception e) {
+                activity.runOnUiThread(new ToastMessageTask(activity, "Finalize failed: " + e.getMessage()));
+            }
+        }
+    }
+
+    public static class AbortSaveTask implements Runnable {
+        private final ConcurrentHashMap<String, NativeSaveSession> sessions;
+        private final String id;
+
+        public AbortSaveTask(ConcurrentHashMap<String, NativeSaveSession> sessions, String id) {
+            this.sessions = sessions;
+            this.id = id;
+        }
+
+        @Override
+        public void run() {
+            NativeSaveSession session = sessions.remove(id);
+            if (session != null && session.bos != null) {
+                try { session.bos.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public static class NativeStreamDownloadTask implements Runnable {
+        private final MainActivity activity;
+        private final String url;
+        private final String fileName;
+        private final String mimeType;
+        private final String authHeader;
+
+        public NativeStreamDownloadTask(MainActivity activity, String url, String fileName, String mimeType, String authHeader) {
+            this.activity = activity;
+            this.url = url;
+            this.fileName = fileName;
+            this.mimeType = mimeType;
+            this.authHeader = authHeader;
+        }
+
+        @Override
+        public void run() {
+            HttpURLConnection conn = null;
+            NativeSaveSession session = null;
+            try {
+                String currentUrl = url;
+                if (currentUrl != null && currentUrl.startsWith("/")) {
+                    currentUrl = "https://shareboxzen.onrender.com" + currentUrl;
+                }
+
+                activity.runOnUiThread(new ToastMessageTask(activity, "⚡ High-speed download started: " + fileName));
+
+                // Follow up to 5 HTTP redirects (including 302 to Supabase CDN)
+                for (int hop = 0; hop < 5; hop++) {
+                    URL parsedUrl = new URL(currentUrl);
+                    conn = (HttpURLConnection) parsedUrl.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(60000);
+                    if (authHeader != null && !authHeader.isEmpty() && hop == 0) {
+                        conn.setRequestProperty("Authorization", authHeader);
+                    }
+                    int code = conn.getResponseCode();
+                    if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP
+                            || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null) throw new Exception("Empty redirect location");
+                        currentUrl = new URL(parsedUrl, loc).toString();
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn == null) throw new Exception("Connection failed");
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new Exception("Server returned HTTP " + code);
+                }
+
+                String ctype = conn.getContentType();
+                if (ctype != null && ctype.toLowerCase().contains("application/json")) {
+                    throw new Exception("Server returned JSON error instead of file");
+                }
+
+                session = openMediaStoreSession(activity, fileName, mimeType);
+                InputStream in = new BufferedInputStream(conn.getInputStream(), 262144);
+                byte[] buf = new byte[262144]; // 256KB zero-RAM streaming buffer
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    session.bos.write(buf, 0, read);
+                }
+                in.close();
+                finalizeMediaStoreSession(activity, session);
+                activity.runOnUiThread(new ToastAndOpenTask(activity, session));
+            } catch (Exception e) {
+                if (session != null && session.bos != null) {
+                    try { session.bos.close(); } catch (Exception ignored) {}
+                }
+                activity.runOnUiThread(new ToastMessageTask(activity, "Download failed: " + e.getMessage()));
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
         }
     }
 
@@ -380,6 +586,9 @@ public class MainActivity extends Activity implements DownloadListener {
 
     public static class NativeFileBridge {
         private final MainActivity activity;
+        private final ExecutorService writerExecutor = Executors.newSingleThreadExecutor();
+        private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(4);
+        private final ConcurrentHashMap<String, NativeSaveSession> activeSessions = new ConcurrentHashMap<>();
 
         public NativeFileBridge(MainActivity activity) {
             this.activity = activity;
@@ -393,13 +602,37 @@ public class MainActivity extends Activity implements DownloadListener {
         @JavascriptInterface
         public void saveFileToDevice(String base64Data, String fileName, String mimeType) {
             if (base64Data == null || fileName == null) return;
-            activity.runOnUiThread(new SaveFileTask(activity, base64Data, fileName, mimeType));
+            writerExecutor.execute(new SaveFileTask(activity, base64Data, fileName, mimeType));
+        }
+
+        @JavascriptInterface
+        public void beginNativeFileSave(String transferId, String fileName, String mimeType) {
+            if (transferId == null || fileName == null) return;
+            writerExecutor.execute(new BeginSaveTask(activity, activeSessions, transferId, fileName, mimeType));
+        }
+
+        @JavascriptInterface
+        public void appendNativeFileChunk(String transferId, String base64Chunk) {
+            if (transferId == null || base64Chunk == null) return;
+            writerExecutor.execute(new AppendSaveTask(activeSessions, transferId, base64Chunk));
+        }
+
+        @JavascriptInterface
+        public void finishNativeFileSave(String transferId) {
+            if (transferId == null) return;
+            writerExecutor.execute(new FinishSaveTask(activity, activeSessions, transferId));
+        }
+
+        @JavascriptInterface
+        public void abortNativeFileSave(String transferId) {
+            if (transferId == null) return;
+            writerExecutor.execute(new AbortSaveTask(activeSessions, transferId));
         }
 
         @JavascriptInterface
         public void downloadFileFromUrl(String url, String fileName, String mimeType, String authHeader) {
             if (url == null) return;
-            activity.runOnUiThread(new DownloadUrlTask(activity, url, fileName, mimeType));
+            downloadExecutor.execute(new NativeStreamDownloadTask(activity, url, fileName, mimeType, authHeader));
         }
 
         @JavascriptInterface
@@ -526,7 +759,7 @@ public class MainActivity extends Activity implements DownloadListener {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(new DownloadCompleteReceiver(), new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), Context.RECEIVER_NOT_EXPORTED);
+                registerReceiver(new DownloadCompleteReceiver(), new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), Context.RECEIVER_EXPORTED);
             } else {
                 registerReceiver(new DownloadCompleteReceiver(), new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE));
             }

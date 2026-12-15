@@ -1,5 +1,5 @@
 // ShareBoxZen Lightweight Offline Service Worker
-const CACHE_NAME = 'shareboxzen-v1.0.4';
+const CACHE_NAME = 'shareboxzen-v1.0.5';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -41,9 +41,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-first for HTML/JS/CSS so turbo updates take effect immediately, falling back to cache offline
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      return cached || fetch(event.request).catch(() => caches.match('/'));
-    })
+    fetch(event.request)
+      .then((res) => {
+        if (res && res.status === 200 && event.request.method === 'GET') {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+        }
+        return res;
+      })
+      .catch(() => caches.match(event.request).then((cached) => cached || caches.match('/')))
   );
 });

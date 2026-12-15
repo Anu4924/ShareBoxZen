@@ -1338,9 +1338,10 @@ function initNearbyEngine() {
       btnPickFile.addEventListener('click', () => nearbyFileInput.click());
       nearbyFileInput.addEventListener('change', (e) => {
         if (e.target.files.length > 0) {
-          const file = e.target.files[0];
-          showToast(`Proposing zero-internet transfer of "${file.name}" to peer...`, 'info');
-          nearbyEngine.sendP2PFile(file);
+          const files = Array.from(e.target.files);
+          showToast(`Starting ${files.length} high-speed P2P transfer(s)...`, 'info');
+          nearbyEngine.sendP2PFile(files);
+          e.target.value = '';
         }
       });
     }
@@ -1786,7 +1787,7 @@ async function startSendFilesQueue() {
       const recipientId = selectedRecipient ? (selectedRecipient.id || selectedRecipient.username) : null;
       await new Promise((resolve, reject) => {
         currentChunker = new ZenChunker({
-          concurrency: 6,
+          concurrency: 8,
           onProgress: (metrics) => {
             const fill = document.getElementById('clean-progress-fill');
             const pct = document.getElementById('clean-stat-pct');
@@ -2446,8 +2447,16 @@ async function executeFileDownload(id, password = null) {
 
     // 3. CASE A: Unencrypted File
     if (!transfer.isEncrypted) {
-      // For files <= 45MB: fetch blob directly for instant native Android MediaStore album saving or same-origin browser download
-      if (!transfer.fileSize || transfer.fileSize <= 45 * 1024 * 1024) {
+      // Android Native App: ALWAYS stream directly in Java with 256KB buffer straight to Albums/Gallery or My Files (zero WebView OOM, full wire speed!)
+      if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.downloadFileFromUrl === 'function') {
+        window.ShareBoxAndroid.downloadFileFromUrl(absoluteDownloadUrl, fileName, mimeType, '');
+        const dest = isImageOrVideo ? 'Albums / Gallery' : 'My Files / Downloads';
+        showToast(`⚡ High-speed download to ${dest}: ${fileName}`, 'success');
+        return;
+      }
+
+      // Web Browser <= 100MB: fetch blob directly for clean filename preservation even across cross-origin CDN redirects
+      if (!transfer.fileSize || transfer.fileSize <= 100 * 1024 * 1024) {
         showToast(`Downloading ${fileName}...`, 'info');
         const fileRes = await fetch(downloadPath);
         if (!fileRes.ok) {
@@ -2459,31 +2468,6 @@ async function executeFileDownload(id, password = null) {
           throw new Error(jsonErr.error || 'Server error during download.');
         }
         const fileBlob = await fileRes.blob();
-
-        // Android App: save directly into Gallery/Albums or Downloads via MediaStore bridge
-        if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.saveFileToDevice === 'function') {
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            try {
-              const base64 = reader.result.split(',')[1];
-              window.ShareBoxAndroid.saveFileToDevice(base64, fileName, mimeType);
-              const dest = isImageOrVideo ? 'Albums / Gallery' : 'My Files / Downloads';
-              showToast(`✓ Saved to ${dest}: ${fileName}`, 'success');
-              if (typeof window.ShareBoxAndroid.openLastSavedFile === 'function') {
-                setTimeout(() => {
-                  try { window.ShareBoxAndroid.openLastSavedFile(); } catch (e) {}
-                }, 600);
-              }
-            } catch (saveErr) {
-              console.error('Android native save error, falling back:', saveErr);
-              window.ShareBoxAndroid.downloadFileFromUrl(absoluteDownloadUrl, fileName, mimeType, '');
-            }
-          };
-          reader.readAsDataURL(fileBlob);
-          return;
-        }
-
-        // Web Browser: create same-origin blob URL (immune to cross-origin download restrictions)
         const blobUrl = URL.createObjectURL(fileBlob);
         const a = document.createElement('a');
         a.href = blobUrl;
@@ -2496,20 +2480,14 @@ async function executeFileDownload(id, password = null) {
         return;
       }
 
-      // Large files (> 45MB): stream directly via DownloadManager in Android or anchor in browser
-      if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.downloadFileFromUrl === 'function') {
-        window.ShareBoxAndroid.downloadFileFromUrl(absoluteDownloadUrl, fileName, mimeType, '');
-        showToast(`✓ Starting download to My Files: ${fileName}`, 'success');
-        return;
-      }
-
+      // Web Browser > 100MB: stream directly via browser download manager
       const a = document.createElement('a');
       a.href = downloadPath;
       a.download = fileName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      showToast(`✓ Starting download: ${fileName}`, 'success');
+      showToast(`✓ Starting stream download: ${fileName}`, 'success');
       return;
     }
 
@@ -2544,39 +2522,47 @@ async function executeFileDownload(id, password = null) {
 
     const cipherBuf = await fileRes.arrayBuffer();
     const cryptoKey = await ZenChunker.importKey(keyInput.trim());
+
+    if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.beginNativeFileSave === 'function') {
+      const nativeSessionId = `enc_${Date.now()}`;
+      window.ShareBoxAndroid.beginNativeFileSave(nativeSessionId, fileName, mimeType);
+      try {
+        await ZenChunker.decryptFramedStream(cipherBuf, cryptoKey, async (plainChunk) => {
+          // Stream 1MB sub-slices across JNI bridge without allocating giant Base64 strings
+          const SLICE = 1024 * 1024;
+          for (let off = 0; off < plainChunk.length; off += SLICE) {
+            const part = plainChunk.subarray(off, Math.min(off + SLICE, plainChunk.length));
+            let bin = '';
+            const CHUNK = 0x8000;
+            for (let i = 0; i < part.length; i += CHUNK) {
+              bin += String.fromCharCode.apply(null, part.subarray(i, i + CHUNK));
+            }
+            window.ShareBoxAndroid.appendNativeFileChunk(nativeSessionId, btoa(bin));
+          }
+        });
+        window.ShareBoxAndroid.finishNativeFileSave(nativeSessionId);
+        const dest = isImageOrVideo ? 'Albums / Gallery' : 'My Files / Downloads';
+        showToast(`✓ Decrypted & saved to ${dest}: ${fileName}`, 'success');
+      } catch (decErr) {
+        window.ShareBoxAndroid.abortNativeFileSave(nativeSessionId);
+        throw decErr;
+      }
+      return;
+    }
+
     const plainBuf = await ZenChunker.decryptBuffer(cipherBuf, cryptoKey);
     const fileBlob = new Blob([plainBuf], { type: mimeType });
     showToast('✓ Client-side decryption successful!', 'success');
 
-    if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.saveFileToDevice === 'function') {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        try {
-          const base64 = reader.result.split(',')[1];
-          window.ShareBoxAndroid.saveFileToDevice(base64, fileName, mimeType);
-          const dest = isImageOrVideo ? 'Albums / Gallery' : 'My Files / Downloads';
-          showToast(`✓ Saved to ${dest}: ${fileName}`, 'success');
-          if (typeof window.ShareBoxAndroid.openLastSavedFile === 'function') {
-            setTimeout(() => {
-              try { window.ShareBoxAndroid.openLastSavedFile(); } catch (e) {}
-            }, 600);
-          }
-        } catch (saveErr) {
-          console.error('Android native save error:', saveErr);
-        }
-      };
-      reader.readAsDataURL(fileBlob);
-    } else {
-      const url = URL.createObjectURL(fileBlob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
-      showToast('✓ Saved: ' + fileName, 'success');
-    }
+    const url = URL.createObjectURL(fileBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showToast('✓ Saved: ' + fileName, 'success');
   } catch (err) {
     console.error('executeFileDownload error:', err);
     showToast('Download failed: ' + err.message, 'error');
