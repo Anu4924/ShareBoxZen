@@ -2982,8 +2982,14 @@ function initNetworkStatusWatcher() {
 
   async function checkConnectivity() {
     if (!navigator.onLine) {
+      if (window.ShareBoxAndroid) {
+        banner.style.background = '#1e3a8a';
+        banner.innerHTML = '📡 <strong>Offline Mode Ready:</strong> Use <strong>Nearby Share</strong> over Wi-Fi / Mobile Hotspot without internet! (Internet required only for Cloud Links)';
+      } else {
+        banner.style.background = '#991b1b';
+        banner.innerHTML = '⚠️ <strong>Offline Mode (Cached Shell):</strong> Internet connection or ShareBoxZen server is required for Cloud Transfers. Nearby P2P transfers require local network signaling.';
+      }
       banner.style.display = 'block';
-      banner.innerHTML = '⚠️ <strong>Offline Mode (Cached Shell):</strong> Internet connection or ShareBoxZen server is required for Cloud Transfers. Nearby P2P transfers require local network signaling.';
       return;
     }
     try {
@@ -2991,12 +2997,19 @@ function initNetworkStatusWatcher() {
       if (res.ok) {
         banner.style.display = 'none';
       } else {
+        banner.style.background = '#991b1b';
         banner.style.display = 'block';
         banner.innerHTML = '⚠️ <strong>Server Connection Issue:</strong> Cloud transfers unavailable. Running from local cache.';
       }
     } catch (e) {
+      if (window.ShareBoxAndroid) {
+        banner.style.background = '#1e3a8a';
+        banner.innerHTML = '📡 <strong>Offline App Mode:</strong> Zero-Internet Wi-Fi / Hotspot Nearby Share is ready!';
+      } else {
+        banner.style.background = '#991b1b';
+        banner.innerHTML = '⚠️ <strong>Server Unreachable:</strong> Running from local cache. Connect to internet or start local ShareBoxZen server.';
+      }
       banner.style.display = 'block';
-      banner.innerHTML = '⚠️ <strong>Server Unreachable:</strong> Running from local cache. Connect to internet or start local ShareBoxZen server.';
     }
   }
 
@@ -3006,9 +3019,60 @@ function initNetworkStatusWatcher() {
   setInterval(checkConnectivity, 30000);
 }
 
+let deferredPwaPrompt = null;
+
+window.triggerInstallPhoneApp = async function() {
+  if (deferredPwaPrompt) {
+    try {
+      deferredPwaPrompt.prompt();
+      const choice = await deferredPwaPrompt.userChoice;
+      deferredPwaPrompt = null;
+      if (choice && choice.outcome === 'accepted') {
+        if (typeof showToast === 'function') showToast('ShareBoxZen Phone App installed! Open it from your Home Screen.', 'success');
+      }
+      return;
+    } catch (e) {}
+  }
+  if (typeof showToast === 'function') {
+    showToast('Tap Chrome ⋮ Menu → "Add to Home screen" / "Install app", OR tap "Download Android APK"!', 'info');
+  } else {
+    alert('Tap Chrome ⋮ Menu -> "Install app" / "Add to Home screen", OR tap Download Android APK.');
+  }
+};
+
+function initAppInstallPrompts() {
+  const isStandalonePwa = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+  const isInsideNativeApp = Boolean(window.ShareBoxAndroid) || isBundledLocalOrigin() || isStandalonePwa;
+
+  document.querySelectorAll('.web-only-app-cta').forEach(el => {
+    el.style.display = isInsideNativeApp ? 'none' : '';
+  });
+
+  if (isInsideNativeApp) return;
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPwaPrompt = e;
+    document.querySelectorAll('.pwa-install-btn').forEach(btn => {
+      btn.style.display = 'inline-flex';
+    });
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredPwaPrompt = null;
+    document.querySelectorAll('.web-only-app-cta').forEach(el => {
+      el.style.display = 'none';
+    });
+    if (typeof showToast === 'function') {
+      showToast('ShareBoxZen Phone App installed! Check your Home Screen / App Drawer.', 'success');
+    }
+  });
+}
+
 // Global bootstrap
 document.addEventListener('DOMContentLoaded', async () => {
   initThemeSwitcher();
+  initAppInstallPrompts();
   initNetworkStatusWatcher();
   initAuthSystem();
   initTabs();

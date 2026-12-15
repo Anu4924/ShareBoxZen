@@ -117,6 +117,18 @@ public class MainActivity extends Activity implements DownloadListener {
 
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null && request.getUrl() != null) {
+                Uri uri = request.getUrl();
+                String host = uri.getHost();
+                String path = uri.getPath() != null ? uri.getPath() : "";
+                if ("shareboxzen.onrender.com".equalsIgnoreCase(host)
+                        && !path.startsWith("/api/")
+                        && !path.startsWith("/d/")
+                        && !path.endsWith(".apk")) {
+                    view.loadUrl(MainActivity.mapUriToLocalAppUrl(uri));
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -1707,16 +1719,40 @@ public class MainActivity extends Activity implements DownloadListener {
             }
         } catch (Exception ignored) {}
 
-        Intent intent = getIntent();
-        Uri data = intent != null ? intent.getData() : null;
-        if (data != null && isInternetLikelyConnected()) {
-            webView.loadUrl(data.toString());
-        } else if (isInternetLikelyConnected()) {
-            webView.loadUrl(REMOTE_APP_URL);
-        } else {
-            // Zero-delay instant offline boot via hardened virtual HTTPS origin
-            webView.loadUrl(LOCAL_APP_URL);
+        webView.loadUrl(buildLocalUrlFromIntent(getIntent()));
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (webView != null && intent != null && intent.getData() != null) {
+            webView.loadUrl(buildLocalUrlFromIntent(intent));
         }
+    }
+
+    public static String mapUriToLocalAppUrl(Uri data) {
+        if (data == null) return LOCAL_APP_URL;
+        String path = data.getPath();
+        if (path == null || path.isEmpty() || "/".equals(path)) {
+            path = "/index.html";
+        }
+        StringBuilder sb = new StringBuilder("https://");
+        sb.append(LOCAL_APP_HOST).append(path);
+        String query = data.getEncodedQuery();
+        if (query != null && !query.isEmpty()) {
+            sb.append("?").append(query);
+        }
+        String frag = data.getEncodedFragment();
+        if (frag != null && !frag.isEmpty()) {
+            sb.append("#").append(frag);
+        }
+        return sb.toString();
+    }
+
+    private String buildLocalUrlFromIntent(Intent intent) {
+        if (intent == null) return LOCAL_APP_URL;
+        return mapUriToLocalAppUrl(intent.getData());
     }
 
     private boolean isInternetLikelyConnected() {

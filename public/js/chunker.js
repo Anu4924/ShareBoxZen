@@ -428,7 +428,8 @@ class ZenChunker {
       const xhr = new XMLHttpRequest();
       this.activeXhrs.set(index, xhr);
 
-      xhr.open('POST', `/api/transfer/${this.transferId}/chunk/${index}`, true);
+      const apiHost = (typeof getActiveServerHost === 'function') ? getActiveServerHost() : '';
+      xhr.open('POST', `${apiHost}/api/transfer/${this.transferId}/chunk/${index}`, true);
       xhr.timeout = 45000; // 45s per chunk prevents stalled sockets
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.setRequestHeader('X-Chunk-Index', index.toString());

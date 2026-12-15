@@ -2777,12 +2777,13 @@ select:focus {
   <!-- PWA & Mobile Web App Manifest -->
   <link rel="manifest" href="manifest.json">
   <meta name="theme-color" content="#2563EB">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="ShareBoxZen">
   <link rel="apple-touch-icon" href="icon-192.png">
   <script>
-    if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
+    if ('serviceWorker' in navigator && window.location.protocol.startsWith('http') && window.location.hostname !== 'local.shareboxzen.app') {
       window.addEventListener('load', function() {
         navigator.serviceWorker.register('sw.js').catch(function(err) {
           console.warn('SW reg notice:', err);
@@ -2821,6 +2822,15 @@ select:focus {
       <div class="auth-switcher">
         <button id="btn-switch-to-create-tab" class="auth-switch-btn active" type="button" onclick="showAuthView('register')">Create Account</button>
         <button id="btn-switch-to-login-tab" class="auth-switch-btn" type="button" onclick="showAuthView('login')">Sign In</button>
+      </div>
+
+      <div class="web-only-app-cta" style="display: flex; gap: 0.5rem; margin-bottom: 0.95rem; flex-wrap: wrap;">
+        <a href="/ShareBoxZen.apk" download="ShareBoxZen.apk" class="btn btn-sm" style="flex: 1 1 140px; justify-content: center; text-decoration: none;">
+          &#128241; Download Android APK
+        </a>
+        <button type="button" class="btn btn-secondary btn-sm pwa-install-btn" onclick="triggerInstallPhoneApp()" style="flex: 1 1 130px; justify-content: center;">
+          &#128242; Install Phone App
+        </button>
       </div>
 
       <form id="form-register" onsubmit="event.preventDefault(); handleRegisterSubmit();">
@@ -2987,6 +2997,15 @@ select:focus {
         <button id="btn-login-to-login-tab" class="auth-switch-btn active" type="button" onclick="showAuthView('login')">Sign In</button>
       </div>
 
+      <div class="web-only-app-cta" style="display: flex; gap: 0.5rem; margin-bottom: 0.95rem; flex-wrap: wrap;">
+        <a href="/ShareBoxZen.apk" download="ShareBoxZen.apk" class="btn btn-sm" style="flex: 1 1 140px; justify-content: center; text-decoration: none;">
+          &#128241; Download Android APK
+        </a>
+        <button type="button" class="btn btn-secondary btn-sm pwa-install-btn" onclick="triggerInstallPhoneApp()" style="flex: 1 1 130px; justify-content: center;">
+          &#128242; Install Phone App
+        </button>
+      </div>
+
       <form id="form-login" onsubmit="event.preventDefault(); handleLoginSubmit();">
         <div class="form-group" style="margin-bottom: 1rem;">
           <label for="login-identifier">Username, Gmail or Mobile Number</label>
@@ -3132,6 +3151,14 @@ select:focus {
         <div id="network-dot" class="status-dot"></div>
         <span id="network-status-text">Detecting Network...</span>
       </div>
+
+      <!-- Browser-only App Install / APK Buttons (hidden inside Android App & installed PWA) -->
+      <a href="/ShareBoxZen.apk" download="ShareBoxZen.apk" class="btn btn-sm web-only-app-cta" style="text-decoration: none; padding: 0.35rem 0.7rem; font-size: 0.76rem;" title="Download Android App (APK)">
+        &#128241; Get APK
+      </a>
+      <button type="button" class="btn btn-secondary btn-sm web-only-app-cta pwa-install-btn" onclick="triggerInstallPhoneApp()" style="padding: 0.35rem 0.7rem; font-size: 0.76rem; display: none;" title="Install Phone App">
+        &#128242; Install App
+      </button>
 
       <!-- Theme Switcher Segmented Control -->
       <div class="theme-switch-control" role="group" aria-label="Theme Switcher">

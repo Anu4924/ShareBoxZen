@@ -1,8 +1,10 @@
 {
+  "id": "/",
   "name": "ShareBoxZen",
   "short_name": "ShareBoxZen",
   "description": "Zero-Internet Nearby & Resilient Remote File Transfer",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#000000",
   "theme_color": "#2563EB",
