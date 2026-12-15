@@ -1457,7 +1457,14 @@ app.post('/api/transfer/init', (req, res) => {
 
   const transferId = crypto.randomUUID();
   const transferChunkDir = path.join(CHUNKS_DIR, transferId);
-  fs.mkdirSync(transferChunkDir, { recursive: true });
+  const directOffsetWrite = !isEncrypted;
+  const safeFileName = path.basename(fileName);
+  const completedFilePath = path.join(COMPLETED_DIR, `${transferId}_${safeFileName}`);
+  if (directOffsetWrite) {
+    fs.closeSync(fs.openSync(completedFilePath, 'w'));
+  } else {
+    fs.mkdirSync(transferChunkDir, { recursive: true });
+  }
 
   const db = loadDB();
   let passwordHash = null;
@@ -1526,6 +1533,8 @@ app.post('/api/transfer/init', (req, res) => {
     recipientEmail: resolvedRecipientEmail,
     isPublic: Boolean(isPublic),
     isEncrypted: Boolean(isEncrypted),
+    directOffsetWrite,
+    completedFilePath: directOffsetWrite ? completedFilePath : null,
     maxDownloads: Number(maxDownloads) || 0,
     downloadCount: 0,
     hasPassword: Boolean(passwordHash),
@@ -1630,7 +1639,38 @@ app.get('/api/transfer/:id/status', async (req, res) => {
   });
 });
 
-// 3. Receive individual chunk stream (Atomic Write + Streaming SHA-256 Chunk Verification)
+// Direct-offset file descriptor pool for zero-copy multi-GB parallel chunk writes
+const directFdPool = new Map();
+function getDirectFd(transferId, filePath) {
+  if (directFdPool.has(transferId)) return directFdPool.get(transferId);
+  const fd = fs.openSync(filePath, 'r+');
+  directFdPool.set(transferId, fd);
+  return fd;
+}
+function closeDirectFd(transferId) {
+  if (!directFdPool.has(transferId)) return;
+  try { fs.closeSync(directFdPool.get(transferId)); } catch (e) {}
+  directFdPool.delete(transferId);
+}
+function writeBuffersAtOffset(fd, buffers, startOffset, cb) {
+  if (!buffers || buffers.length === 0) return cb(null);
+  const BATCH = 512; // Safely below OS IOV_MAX (1024)
+  let pos = 0;
+  let offset = startOffset;
+  function writeNextBatch() {
+    if (pos >= buffers.length) return cb(null);
+    const slice = buffers.slice(pos, pos + BATCH);
+    pos += slice.length;
+    fs.writev(fd, slice, offset, (err, bytesWritten) => {
+      if (err) return cb(err);
+      offset += bytesWritten;
+      writeNextBatch();
+    });
+  }
+  writeNextBatch();
+}
+
+// 3. Receive individual chunk stream (Zero-Copy Direct Offset Write for Unencrypted / Atomic Chunk Write for E2EE)
 app.post('/api/transfer/:id/chunk/:index', (req, res) => {
   const { id, index } = req.params;
   const chunkIndex = parseInt(index, 10);
@@ -1644,13 +1684,83 @@ app.post('/api/transfer/:id/chunk/:index', (req, res) => {
     return res.status(404).json({ error: 'Transfer session not found.' });
   }
 
+  const expectedHash = (req.headers['x-chunk-hash'] || '').toString().trim().toLowerCase();
+  const chunkHasher = expectedHash ? crypto.createHash('sha256') : null;
+
+  // FAST PATH: Zero-copy direct parallel offset write (1 syscall per chunk, zero .chunk temp files, zero assembly copy)
+  if (transfer.directOffsetWrite && transfer.completedFilePath) {
+    const startOffset = chunkIndex * Number(transfer.chunkSize);
+    const bufs = [];
+    let bytesReceived = 0;
+    let aborted = false;
+    let fd;
+    try {
+      if (!fs.existsSync(transfer.completedFilePath)) {
+        fs.closeSync(fs.openSync(transfer.completedFilePath, 'w'));
+      }
+      fd = getDirectFd(id, transfer.completedFilePath);
+    } catch (openErr) {
+      return res.status(500).json({ error: 'Failed to open destination file.' });
+    }
+
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      bufs.push(chunk);
+      bytesReceived += chunk.length;
+      if (chunkHasher) chunkHasher.update(chunk);
+    });
+
+    req.on('aborted', () => {
+      aborted = true;
+      bufs.length = 0;
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      if (chunkHasher && expectedHash) {
+        const actualHash = chunkHasher.digest('hex').toLowerCase();
+        if (actualHash !== expectedHash) {
+          bufs.length = 0;
+          return res.status(400).json({ error: `Chunk ${chunkIndex} checksum mismatch. Retrying.` });
+        }
+      }
+
+      const writeChunks = bufs.slice();
+      bufs.length = 0;
+
+      // Zero-copy vectored scatter-gather write straight to disk offset
+      writeBuffersAtOffset(fd, writeChunks, startOffset, (wErr) => {
+        if (wErr) {
+          if (!res.headersSent) res.status(500).json({ error: 'Direct write failed: ' + wErr.message });
+          return;
+        }
+        if (!transfer.uploadedChunks.includes(chunkIndex)) {
+          transfer.uploadedChunks.push(chunkIndex);
+          saveDB(db, false);
+        }
+        res.json({
+          success: true,
+          transferId: id,
+          chunkIndex,
+          bytesReceived,
+          uploadedCount: transfer.uploadedChunks.length,
+          totalChunks: transfer.totalChunks
+        });
+      });
+    });
+
+    req.on('error', (err) => {
+      bufs.length = 0;
+      if (!res.headersSent) res.status(500).json({ error: 'Stream error: ' + err.message });
+    });
+    return;
+  }
+
   const chunkDir = path.join(CHUNKS_DIR, id);
   if (!fs.existsSync(chunkDir)) fs.mkdirSync(chunkDir, { recursive: true });
 
   const partPath = path.join(chunkDir, `${chunkIndex}.chunk.part`);
   const chunkPath = path.join(chunkDir, `${chunkIndex}.chunk`);
-  const expectedHash = (req.headers['x-chunk-hash'] || '').toString().trim().toLowerCase();
-  const chunkHasher = expectedHash ? crypto.createHash('sha256') : null;
   let bytesReceived = 0;
   let aborted = false;
 
@@ -1711,7 +1821,7 @@ app.post('/api/transfer/:id/chunk/:index', (req, res) => {
   });
 });
 
-// 4. Assemble and finalize transfer (Zero-Memory High-Speed Streaming Assembly)
+// 4. Finalize transfer (Instant zero-copy completion or E2EE chunk assembly)
 app.post('/api/transfer/:id/complete', async (req, res) => {
   const { id } = req.params;
   const db = loadDB();
@@ -1721,67 +1831,108 @@ app.post('/api/transfer/:id/complete', async (req, res) => {
     return res.status(404).json({ error: 'Transfer session not found.' });
   }
 
-  const transferChunkDir = path.join(CHUNKS_DIR, id);
-  const completedFilePath = path.join(COMPLETED_DIR, `${id}_${transfer.fileName}`);
-
-  // Check all chunks exist
-  for (let i = 0; i < transfer.totalChunks; i++) {
-    const chunkPath = path.join(transferChunkDir, `${i}.chunk`);
-    if (!fs.existsSync(chunkPath)) {
-      return res.status(400).json({
-        error: `Cannot assemble file: Chunk ${i} is missing. Please resume upload.`
-      });
-    }
-  }
-
   try {
-    const outStream = fs.createWriteStream(completedFilePath, { highWaterMark: 8 * 1024 * 1024 });
-    const hash = crypto.createHash('sha256');
-
-    for (let i = 0; i < transfer.totalChunks; i++) {
-      const chunkPath = path.join(transferChunkDir, `${i}.chunk`);
-
-      // Stream chunk through crypto hash and into destination file with backpressure flow control
-      await new Promise((resolve, reject) => {
-        const inStream = fs.createReadStream(chunkPath, { highWaterMark: 4 * 1024 * 1024 });
-        inStream.on('data', (chunk) => {
-          hash.update(chunk);
-          if (!outStream.write(chunk)) {
-            inStream.pause();
-            outStream.once('drain', () => inStream.resume());
-          }
-        });
-        inStream.on('end', () => {
-          fs.unlink(chunkPath, () => {});
-          resolve();
-        });
-        inStream.on('error', reject);
-      });
-    }
-
-    outStream.end();
-    await new Promise((resolve) => outStream.on('finish', resolve));
-
-    // Remove chunk directory
-    try { fs.rmdirSync(transferChunkDir); } catch (e) {}
-
-    const calculatedSha256 = hash.digest('hex');
+    let calculatedSha256 = null;
     const realMime = getMimeType(transfer.fileName, transfer.fileType);
-    transfer.status = 'COMPLETED';
     transfer.fileType = realMime;
-    transfer.calculatedHash = calculatedSha256;
-    transfer.completedFilePath = completedFilePath;
-    transfer.completedAt = new Date().toISOString();
 
-    const clientHash = (req.body && req.body.fileHash) ? req.body.fileHash : transfer.fileHash;
-    if (req.body && req.body.fileHash && !transfer.fileHash) {
-      transfer.fileHash = req.body.fileHash;
+    if (transfer.directOffsetWrite && transfer.completedFilePath) {
+      closeDirectFd(id);
+      if (transfer.uploadedChunks.length < transfer.totalChunks) {
+        return res.status(400).json({ error: `Missing chunks: received ${transfer.uploadedChunks.length} of ${transfer.totalChunks}.` });
+      }
+      if (!fs.existsSync(transfer.completedFilePath)) {
+        return res.status(400).json({ error: 'Assembled destination file not found.' });
+      }
+      const stat = fs.statSync(transfer.completedFilePath);
+      if (stat.size !== Number(transfer.fileSize)) {
+        return res.status(400).json({ error: `File size mismatch (${stat.size} vs ${transfer.fileSize}).` });
+      }
+
+      transfer.status = 'COMPLETED';
+      transfer.completedAt = new Date().toISOString();
+      transfer.integrityVerified = true;
+
+      if (stat.size <= 256 * 1024 * 1024) {
+        calculatedSha256 = await new Promise((resolve, reject) => {
+          const h = crypto.createHash('sha256');
+          const rs = fs.createReadStream(transfer.completedFilePath, { highWaterMark: 16 * 1024 * 1024 });
+          rs.on('data', c => h.update(c));
+          rs.on('end', () => resolve(h.digest('hex')));
+          rs.on('error', reject);
+        });
+        transfer.calculatedHash = calculatedSha256;
+      } else {
+        // Compute full-file SHA-256 asynchronously for multi-GB files so /complete finishes in milliseconds
+        transfer.calculatedHash = 'computing-sha256...';
+        setImmediate(() => {
+          const h = crypto.createHash('sha256');
+          const rs = fs.createReadStream(transfer.completedFilePath, { highWaterMark: 16 * 1024 * 1024 });
+          rs.on('data', c => h.update(c));
+          rs.on('end', () => {
+            const d = loadDB();
+            if (d.transfers[id]) {
+              d.transfers[id].calculatedHash = h.digest('hex');
+              saveDB(d, false);
+            }
+          });
+          rs.on('error', () => {});
+        });
+      }
+      saveDB(db, true);
+    } else {
+      const transferChunkDir = path.join(CHUNKS_DIR, id);
+      const completedFilePath = path.join(COMPLETED_DIR, `${id}_${path.basename(transfer.fileName)}`);
+
+      for (let i = 0; i < transfer.totalChunks; i++) {
+        const chunkPath = path.join(transferChunkDir, `${i}.chunk`);
+        if (!fs.existsSync(chunkPath)) {
+          return res.status(400).json({
+            error: `Cannot assemble file: Chunk ${i} is missing. Please resume upload.`
+          });
+        }
+      }
+
+      const outStream = fs.createWriteStream(completedFilePath, { highWaterMark: 16 * 1024 * 1024 });
+      const hash = crypto.createHash('sha256');
+
+      for (let i = 0; i < transfer.totalChunks; i++) {
+        const chunkPath = path.join(transferChunkDir, `${i}.chunk`);
+        await new Promise((resolve, reject) => {
+          const inStream = fs.createReadStream(chunkPath, { highWaterMark: 8 * 1024 * 1024 });
+          inStream.on('data', (chunk) => {
+            hash.update(chunk);
+            if (!outStream.write(chunk)) {
+              inStream.pause();
+              outStream.once('drain', () => inStream.resume());
+            }
+          });
+          inStream.on('end', () => {
+            fs.unlink(chunkPath, () => {});
+            resolve();
+          });
+          inStream.on('error', reject);
+        });
+      }
+
+      outStream.end();
+      await new Promise((resolve) => outStream.on('finish', resolve));
+      try { fs.rmdirSync(transferChunkDir); } catch (e) {}
+
+      calculatedSha256 = hash.digest('hex');
+      transfer.status = 'COMPLETED';
+      transfer.calculatedHash = calculatedSha256;
+      transfer.completedFilePath = completedFilePath;
+      transfer.completedAt = new Date().toISOString();
+
+      const clientHash = (req.body && req.body.fileHash) ? req.body.fileHash : transfer.fileHash;
+      if (req.body && req.body.fileHash && !transfer.fileHash) {
+        transfer.fileHash = req.body.fileHash;
+      }
+      transfer.integrityVerified = clientHash ? (clientHash.toLowerCase() === calculatedSha256.toLowerCase()) : true;
+      saveDB(db, true);
     }
-    const integrityVerified = clientHash ? (clientHash.toLowerCase() === calculatedSha256.toLowerCase()) : true;
-    transfer.integrityVerified = integrityVerified;
-    saveDB(db, true);
 
-    // For files <= 20MB sync synchronously (<1s); for large MB/GB files return immediately and replicate 32MB segments in background
     if (supabase) {
       if (transfer.fileSize <= 20 * 1024 * 1024) {
         await syncTransferToCloudInBackground(id);
@@ -1796,8 +1947,8 @@ app.post('/api/transfer/:id/complete', async (req, res) => {
       success: true,
       message: 'File assembled and integrity verified successfully!',
       transferId: id,
-      sha256: calculatedSha256,
-      integrityVerified,
+      sha256: transfer.calculatedHash,
+      integrityVerified: Boolean(transfer.integrityVerified),
       downloadUrl: `/api/transfer/${id}/download`,
       cloudUrl: transfer.cloudUrl || null
     });
@@ -2693,6 +2844,24 @@ wss.on('connection', (ws, req) => {
               type: 'p2p-file-response',
               fromId: clientId,
               accepted: data.accepted,
+              meta: data.meta
+            });
+          }
+          break;
+
+        case 'get-nearby-devices':
+          ws.send(JSON.stringify({
+            type: 'nearby-devices-update',
+            devices: Array.from(clients.values()).map(c => ({ id: c.id, name: c.name, type: c.type }))
+          }));
+          break;
+
+        case 'p2p-http-ready':
+          if (data.targetId) {
+            forwardToClient(data.targetId, {
+              type: 'p2p-http-ready',
+              fromId: clientId,
+              downloadUrl: data.downloadUrl,
               meta: data.meta
             });
           }

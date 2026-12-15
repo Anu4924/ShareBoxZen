@@ -1,7 +1,7 @@
 /**
  * ShareBoxZen — Dual Theme Design System
- * 1. Light Mode (Pastel Mint #A7E8D0 & Lavender #C9C5F5 on Crisp White & Soft Neutral)
- * 2. Dark Mode (Champagne Gold #D6B879 & Muted Lavender #A995C9 on Graphite-Black #101010, #1B1B1B & #252525)
+ * 1. Light Mode (Crisp Pure White & Vibrant Cobalt/Sky Blue #2563EB / #0EA5E9)
+ * 2. Dark Mode (True OLED Black #000000 & Electric Cyan #38BDF8 + Indigo #818CF8)
  */
 
 /* ==========================================================================
@@ -10,107 +10,107 @@
 
 :root,
 :root[data-theme="light"] {
-  /* Surface & Canvas */
+  /* Surface & Canvas (White & Ice-Blue) */
   --bg-main: #FFFFFF;
-  --bg-secondary: #F7FAF9;
-  --bg-card: #F8FAFC;
-  --bg-card-hover: #F1F4F8;
+  --bg-secondary: #F1F6FF;
+  --bg-card: #FFFFFF;
+  --bg-card-hover: #EFF6FF;
   --bg-input: #FFFFFF;
-  --bg-modal-overlay: rgba(32, 41, 56, 0.45);
-  --bg-chip: #EDF3F1;
+  --bg-modal-overlay: rgba(15, 23, 42, 0.50);
+  --bg-chip: #EFF6FF;
 
   /* Typography */
-  --text-main: #202938;
-  --text-secondary: #75818B;
-  --text-muted: #9AA6B2;
+  --text-main: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #94A3B8;
   --text-inverse: #FFFFFF;
 
-  /* Accents & Brand */
-  --accent-primary: #A7E8D0;           /* Pastel Mint */
-  --accent-primary-hover: #92DFBF;
-  --accent-primary-text: #164E3F;      /* High-contrast accessible text on Mint */
-  --accent-primary-subtle: rgba(167, 232, 208, 0.22);
+  /* Accents & Brand (Cobalt Blue & Sky Cyan) */
+  --accent-primary: #2563EB;           /* Royal Blue */
+  --accent-primary-hover: #1D4ED8;
+  --accent-primary-text: #FFFFFF;
+  --accent-primary-subtle: rgba(37, 99, 235, 0.10);
 
-  --accent-secondary: #C9C5F5;         /* Pastel Lavender */
-  --accent-secondary-subtle: rgba(201, 197, 245, 0.22);
-  --accent-secondary-text: #413B82;
+  --accent-secondary: #0EA5E9;         /* Sky Blue */
+  --accent-secondary-subtle: rgba(14, 165, 233, 0.12);
+  --accent-secondary-text: #0369A1;
 
   /* Borders & Dividers */
-  --border-color: #E8EBEF;
-  --border-focus: #A7E8D0;
-  --border-subtle: #F0F3F6;
+  --border-color: #DCE6F5;
+  --border-focus: #2563EB;
+  --border-subtle: #EEF3FA;
 
   /* States */
-  --state-success: #3BAF86;
-  --state-success-subtle: rgba(59, 175, 134, 0.12);
-  --state-warning: #E09F3E;
-  --state-warning-subtle: rgba(224, 159, 62, 0.14);
-  --state-danger: #E05252;
-  --state-danger-subtle: rgba(224, 82, 82, 0.12);
+  --state-success: #059669;
+  --state-success-subtle: rgba(5, 150, 105, 0.12);
+  --state-warning: #D97706;
+  --state-warning-subtle: rgba(217, 119, 6, 0.14);
+  --state-danger: #DC2626;
+  --state-danger-subtle: rgba(220, 38, 38, 0.12);
 
-  /* Shadows (Subtle, Clean in Light Mode) */
-  --shadow-sm: 0 1px 3px rgba(32, 41, 56, 0.04), 0 1px 2px rgba(32, 41, 56, 0.02);
-  --shadow-card: 0 4px 14px -2px rgba(32, 41, 56, 0.06), 0 2px 6px -1px rgba(32, 41, 56, 0.03);
-  --shadow-modal: 0 16px 36px -4px rgba(32, 41, 56, 0.14), 0 4px 12px rgba(32, 41, 56, 0.05);
+  /* Shadows */
+  --shadow-sm: 0 1px 3px rgba(37, 99, 235, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 6px 20px -4px rgba(37, 99, 235, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+  --shadow-modal: 0 20px 44px -4px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(37, 99, 235, 0.08);
 
   /* Progress & Indicators */
-  --progress-fill: linear-gradient(90deg, #A7E8D0, #C9C5F5);
-  --status-pulse: #3BAF86;
-  --chunk-pending: #E8EBEF;
-  --chunk-uploading: #E09F3E;
-  --chunk-done: #3BAF86;
+  --progress-fill: linear-gradient(90deg, #2563EB, #0EA5E9);
+  --status-pulse: #2563EB;
+  --chunk-pending: #DCE6F5;
+  --chunk-uploading: #0EA5E9;
+  --chunk-done: #2563EB;
 }
 
 :root[data-theme="dark"] {
-  /* Surface & Canvas (Premium Graphite-Black) */
-  --bg-main: #101010;
-  --bg-secondary: #252525;
-  --bg-card: #1B1B1B;
-  --bg-card-hover: #222222;
-  --bg-input: #171717;
-  --bg-modal-overlay: rgba(0, 0, 0, 0.78);
-  --bg-chip: #252525;
+  /* Surface & Canvas (Pure OLED Black) */
+  --bg-main: #000000;
+  --bg-secondary: #0B0F17;
+  --bg-card: #0F141E;
+  --bg-card-hover: #161E2E;
+  --bg-input: #080B10;
+  --bg-modal-overlay: rgba(0, 0, 0, 0.85);
+  --bg-chip: #121926;
 
   /* Typography */
-  --text-main: #F5F2EB;
-  --text-secondary: #AAA49A;
-  --text-muted: #7E776D;
-  --text-inverse: #101010;
+  --text-main: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --text-muted: #64748B;
+  --text-inverse: #020617;
 
-  /* Accents & Brand (Champagne Gold & Muted Lavender) */
-  --accent-primary: #D6B879;           /* Champagne Gold */
-  --accent-primary-hover: #C5A462;
-  --accent-primary-text: #171510;      /* Contrast dark graphite text on gold */
-  --accent-primary-subtle: rgba(214, 184, 121, 0.12);
+  /* Accents & Brand (Electric Cyan & Indigo) */
+  --accent-primary: #38BDF8;           /* Electric Cyan */
+  --accent-primary-hover: #0EA5E9;
+  --accent-primary-text: #020617;
+  --accent-primary-subtle: rgba(56, 189, 248, 0.14);
 
-  --accent-secondary: #A995C9;         /* Muted Lavender */
-  --accent-secondary-subtle: rgba(169, 149, 201, 0.12);
-  --accent-secondary-text: #F5F2EB;
+  --accent-secondary: #818CF8;         /* Soft Indigo */
+  --accent-secondary-subtle: rgba(129, 140, 248, 0.16);
+  --accent-secondary-text: #C7D2FE;
 
-  /* Borders & Dividers (Subtle #343434 in Dark Mode) */
-  --border-color: #343434;
-  --border-focus: #D6B879;
-  --border-subtle: #282828;
+  /* Borders & Dividers */
+  --border-color: #1E293B;
+  --border-focus: #38BDF8;
+  --border-subtle: #131B29;
 
   /* States */
-  --state-success: #D6B879;
-  --state-success-subtle: rgba(214, 184, 121, 0.14);
-  --state-warning: #D9A05B;
-  --state-warning-subtle: rgba(217, 160, 91, 0.14);
-  --state-danger: #D96060;
-  --state-danger-subtle: rgba(217, 96, 96, 0.14);
+  --state-success: #34D399;
+  --state-success-subtle: rgba(52, 211, 153, 0.14);
+  --state-warning: #FBBF24;
+  --state-warning-subtle: rgba(251, 191, 36, 0.14);
+  --state-danger: #F87171;
+  --state-danger-subtle: rgba(248, 113, 113, 0.14);
 
-  /* Shadows (Subtle borders in Dark Mode, minimal shadow) */
+  /* Shadows */
   --shadow-sm: none;
-  --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.45);
-  --shadow-modal: 0 20px 48px rgba(0, 0, 0, 0.85);
+  --shadow-card: 0 6px 24px rgba(0, 0, 0, 0.65);
+  --shadow-modal: 0 24px 56px rgba(0, 0, 0, 0.92);
 
   /* Progress & Indicators */
-  --progress-fill: linear-gradient(90deg, #D6B879, #A995C9);
-  --status-pulse: #D6B879;
-  --chunk-pending: #252525;
-  --chunk-uploading: #D9A05B;
-  --chunk-done: #D6B879;
+  --progress-fill: linear-gradient(90deg, #38BDF8, #818CF8);
+  --status-pulse: #38BDF8;
+  --chunk-pending: #1E293B;
+  --chunk-uploading: #818CF8;
+  --chunk-done: #38BDF8;
 }
 
 /* ==========================================================================
@@ -176,13 +176,15 @@ header {
 }
 
 :root[data-theme="light"] .logo-icon-svg {
-  background: #EDF7F3;
-  color: #164E3F;
+  background: #EFF6FF;
+  color: #2563EB;
+  border-color: #BFDBFE;
 }
 
 :root[data-theme="dark"] .logo-icon-svg {
-  background: #252525;
-  color: #D6B879;
+  background: #121926;
+  color: #38BDF8;
+  border-color: #1E293B;
 }
 
 .logo-text h1 {
@@ -277,10 +279,15 @@ header {
   font-weight: 600;
 }
 
+:root[data-theme="light"] .theme-btn.active {
+  background-color: #2563EB;
+  color: #FFFFFF;
+}
+
 :root[data-theme="dark"] .theme-btn.active {
-  background-color: #252525;
-  color: #D6B879;
-  border: 1px solid var(--border-color);
+  background-color: #161E2E;
+  color: #38BDF8;
+  border: 1px solid #38BDF8;
 }
 
 /* ==========================================================================
@@ -325,15 +332,17 @@ header {
 }
 
 :root[data-theme="light"] .tab-btn.active {
-  background-color: #E6F8F1;
-  color: #164E3F;
-  border-color: #A7E8D0;
+  background-color: #EFF6FF;
+  color: #1D4ED8;
+  border-color: #2563EB;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.14);
 }
 
 :root[data-theme="dark"] .tab-btn.active {
-  background-color: rgba(214, 184, 121, 0.12);
-  color: #D6B879;
-  border-color: #D6B879;
+  background-color: rgba(56, 189, 248, 0.14);
+  color: #38BDF8;
+  border-color: #38BDF8;
+  box-shadow: 0 2px 12px rgba(56, 189, 248, 0.12);
 }
 
 .tab-icon {
@@ -447,7 +456,7 @@ main {
 }
 
 :root[data-theme="dark"] .dropzone:hover .dropzone-icon {
-  color: #D6B879;
+  color: #38BDF8;
 }
 
 .dropzone h3 {
@@ -632,7 +641,7 @@ select:focus {
 }
 
 :root[data-theme="dark"] .tag-active {
-  color: #D6B879;
+  color: #38BDF8;
 }
 
 .tag-paused {
@@ -1090,11 +1099,11 @@ select:focus {
 }
 
 .field-hint.success {
-  color: #3BAF86;
+  color: #059669;
 }
 
 :root[data-theme="dark"] .field-hint.success {
-  color: var(--accent-primary);
+  color: #34D399;
 }
 
 .field-hint.error {
@@ -1324,8 +1333,8 @@ select:focus {
 }
 
 :root[data-theme="dark"] .nav-badge {
-  background-color: #D6B879;
-  color: #101010;
+  background-color: #38BDF8;
+  color: #020617;
 }
 
 .nav-badge.pulse {
@@ -1496,7 +1505,7 @@ select:focus {
 }
 
 :root[data-theme="dark"] .file-type-icon {
-  color: #D6B879;
+  color: #38BDF8;
 }
 
 .file-name-meta {
@@ -1578,8 +1587,8 @@ select:focus {
 }
 
 :root[data-theme="dark"] .recipient-mode-card.active {
-  border-color: #D6B879;
-  background-color: rgba(214, 184, 121, 0.12);
+  border-color: #38BDF8;
+  background-color: rgba(56, 189, 248, 0.12);
 }
 
 .recipient-mode-radio {
@@ -1601,8 +1610,8 @@ select:focus {
 }
 
 :root[data-theme="dark"] .recipient-mode-card.active .recipient-mode-radio {
-  border-color: #D6B879;
-  background-color: #D6B879;
+  border-color: #38BDF8;
+  background-color: #38BDF8;
 }
 
 .recipient-mode-radio::after {
@@ -1714,17 +1723,18 @@ select:focus {
   align-items: center;
   justify-content: center;
   gap: 0.65rem;
-  box-shadow: 0 4px 14px rgba(0,0,0,0.08);
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.22);
   cursor: pointer;
   border: none;
-  background: var(--accent-primary);
-  color: var(--accent-primary-text);
+  background: linear-gradient(135deg, #2563EB, #0EA5E9);
+  color: #FFFFFF;
   transition: all 0.2s ease;
 }
 
 :root[data-theme="dark"] .btn-send-prominent {
-  background: #D6B879;
-  color: #101010;
+  background: linear-gradient(135deg, #38BDF8, #818CF8);
+  color: #020617;
+  box-shadow: 0 6px 22px rgba(56, 189, 248, 0.22);
 }
 
 .btn-send-prominent:hover:not(:disabled) {
@@ -1827,8 +1837,8 @@ select:focus {
 }
 
 :root[data-theme="dark"] .history-subtab-btn.active {
-  background-color: rgba(214, 184, 121, 0.14);
-  color: #D6B879;
+  background-color: rgba(56, 189, 248, 0.14);
+  color: #38BDF8;
 }
 
 .history-toolbar {
@@ -2040,8 +2050,8 @@ select:focus {
 }
 
 :root[data-theme="dark"] .send-mode-card.active {
-  border-color: #D6B879;
-  background-color: rgba(214, 184, 121, 0.12);
+  border-color: #38BDF8;
+  background-color: rgba(56, 189, 248, 0.12);
 }
 
 .mode-badge {
@@ -2202,7 +2212,7 @@ select:focus {
 }
 
 :root[data-theme="dark"] .nearby-device-avatar {
-  color: #D6B879;
+  color: #38BDF8;
 }
 
 .nearby-device-name {
@@ -2240,36 +2250,40 @@ select:focus {
 
 /* Public Share Link Badge High Contrast */
 .history-badge-public {
-  color: #0E7490 !important;
+  color: #2563EB !important;
   font-weight: 700 !important;
   display: inline-flex;
   align-items: center;
 }
 :root[data-theme="dark"] .history-badge-public {
-  color: #67E8F9 !important;
+  color: #38BDF8 !important;
 }
 
 /* Light Mode Secondary Button Crisp Contrast */
 :root:not([data-theme="dark"]) .btn-secondary {
   background-color: #FFFFFF !important;
-  color: #1E293B !important;
-  border-color: #CBD5E1 !important;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05) !important;
+  color: #1E3A8A !important;
+  border-color: #BFDBFE !important;
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.06) !important;
 }
 :root:not([data-theme="dark"]) .btn-secondary:hover:not(:disabled) {
-  background-color: #F8FAFC !important;
-  border-color: #94A3B8 !important;
-  color: #0F172A !important;
+  background-color: #EFF6FF !important;
+  border-color: #2563EB !important;
+  color: #1D4ED8 !important;
 }
 
-/* Light Mode Primary Action Contrast */
+/* Light Mode Primary Action Contrast (White & Royal Blue) */
 :root:not([data-theme="dark"]) .btn:not(.btn-secondary):not(.btn-danger):not(.btn-amber) {
-  background-color: #10B981 !important;
+  background-color: #2563EB !important;
   color: #FFFFFF !important;
   font-weight: 600 !important;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.22) !important;
 }
 :root:not([data-theme="dark"]) .btn:not(.btn-secondary):not(.btn-danger):not(.btn-amber):hover:not(:disabled) {
-  background-color: #059669 !important;
+  background-color: #1D4ED8 !important;
+}
+.btn:active:not(:disabled), .tab-btn:active, .send-mode-card:active {
+  transform: scale(0.985) !important;
 }
 
 /* ==========================================================================

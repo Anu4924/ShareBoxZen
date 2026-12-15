@@ -45,8 +45,8 @@ class ZenChunker {
 
   calculateOptimalChunkSize(fileSize) {
     if (fileSize >= 1024 * 1024 * 1024) {
-      // 1GB+: 6 MB chunks (safe for mobile RAM + Render proxy + high concurrency)
-      return 6 * 1024 * 1024;
+      // 1GB+: 16 MB chunks for ultra-low HTTP overhead on multi-GB transfers
+      return 16 * 1024 * 1024;
     } else if (fileSize >= 200 * 1024 * 1024) {
       // 200MB - 1GB: 4 MB chunks
       return 4 * 1024 * 1024;
@@ -418,7 +418,7 @@ class ZenChunker {
       const encryptedBytes = await ZenChunker.encryptChunk(rawBuffer, this.encryptionKey);
       payloadBuffer = encryptedBytes.buffer;
       payloadBlob = new Blob([encryptedBytes], { type: 'application/octet-stream' });
-    } else if (rawLen <= 8 * 1024 * 1024) {
+    } else if (rawLen <= 16 * 1024 * 1024) {
       payloadBuffer = await slice.arrayBuffer();
     }
 

@@ -4,8 +4,8 @@
   "description": "Zero-Internet Nearby & Resilient Remote File Transfer",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#101010",
-  "theme_color": "#1B1B1B",
+  "background_color": "#000000",
+  "theme_color": "#2563EB",
   "orientation": "portrait-primary",
   "icons": [
     {

@@ -1977,8 +1977,7 @@ async function lookupReceiveTransfer(input) {
 
     // 1. Try token endpoint if token was extracted
     if (token) {
-      const pass = document.getElementById('receive-password')?.value.trim();
-      const url = `/api/share/${token}` + (pass ? `?password=${encodeURIComponent(pass)}` : '');
+      const url = `/api/share/${token}`;
       const res = await fetch(url);
       const data = await res.json();
       if (res.ok) {
@@ -2638,18 +2637,34 @@ function initModals() {
   if (btnCloseDetails) btnCloseDetails.addEventListener('click', () => detailsModal.style.display = 'none');
   if (btnDetailsCloseBottom) btnDetailsCloseBottom.addEventListener('click', () => detailsModal.style.display = 'none');
 
-  if (detailsModal) {
-    detailsModal.addEventListener('click', (e) => {
-      if (e.target === detailsModal) detailsModal.style.display = 'none';
-    });
-  }
+  const modalIds = [
+    'profile-modal',
+    'settings-modal',
+    'theme-modal',
+    'security-modal',
+    'nearby-pair-modal',
+    'nearby-file-modal',
+    'file-details-modal',
+    'confirm-action-modal'
+  ];
 
-  const confirmModal = document.getElementById('confirm-action-modal');
-  if (confirmModal) {
-    confirmModal.addEventListener('click', (e) => {
-      if (e.target === confirmModal) confirmModal.style.display = 'none';
-    });
-  }
+  modalIds.forEach((mId) => {
+    const m = document.getElementById(mId);
+    if (m) {
+      m.addEventListener('click', (e) => {
+        if (e.target === m) m.style.display = 'none';
+      });
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      modalIds.forEach((mId) => {
+        const m = document.getElementById(mId);
+        if (m && m.style.display !== 'none') m.style.display = 'none';
+      });
+    }
+  });
 }
 
 // Confirmation helper returns Promise<{ confirmed, deletePhysical }>
