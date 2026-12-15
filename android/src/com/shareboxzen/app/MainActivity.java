@@ -15,11 +15,18 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
+import android.net.ConnectivityManager;
+import android.net.DhcpInfo;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -33,6 +40,7 @@ import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -40,19 +48,42 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -63,10 +94,20 @@ public class MainActivity extends Activity implements DownloadListener {
 
     public static final int PERMISSION_REQUEST_CODE = 1001;
     public static final int FILE_CHOOSER_REQUEST_CODE = 2002;
+    public static final int OFFLINE_P2P_PICKER_CODE = 2003;
+
+    public static final String REMOTE_APP_URL = "https://shareboxzen.onrender.com";
+    public static final String LOCAL_APP_HOST = "local.shareboxzen.app";
+    public static final String LOCAL_APP_URL = "https://local.shareboxzen.app/index.html";
 
     public WebView webView;
     public ValueCallback<Uri[]> fileUploadCallback;
+    public OfflineNearbyEngine offlineEngine;
+    private String pendingOfflinePeerTarget = null;
 
+    // -------------------------------------------------------------------------
+    // Hardened WebViewClient (Virtual HTTPS Offline Origin - Zero UniversalFileAccess)
+    // -------------------------------------------------------------------------
     public static class AppWebViewClient extends WebViewClient {
         private final MainActivity activity;
 
@@ -81,30 +122,24 @@ public class MainActivity extends Activity implements DownloadListener {
 
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-            if (activity == null) return super.shouldInterceptRequest(view, request);
+            if (activity == null || request == null) return super.shouldInterceptRequest(view, request);
 
             Uri url = request.getUrl();
-            if (url != null && "file".equals(url.getScheme())) {
+            if (url != null && LOCAL_APP_HOST.equalsIgnoreCase(url.getHost())) {
                 String path = url.getPath();
-                if (path != null) {
-                    String cleanPath = path;
-                    if (cleanPath.contains("?")) cleanPath = cleanPath.substring(0, cleanPath.indexOf("?"));
-                    if (cleanPath.contains("#")) cleanPath = cleanPath.substring(0, cleanPath.indexOf("#"));
-                    if (cleanPath.contains("/android_asset/")) {
-                        cleanPath = cleanPath.substring(cleanPath.indexOf("/android_asset/") + "/android_asset/".length());
-                    }
-                    while (cleanPath.startsWith("/")) cleanPath = cleanPath.substring(1);
+                if (path == null || path.isEmpty() || "/".equals(path)) {
+                    path = "index.html";
+                }
+                while (path.startsWith("/")) path = path.substring(1);
+                if (path.isEmpty()) path = "index.html";
 
-                    WebResourceResponse resp = tryLoadAsset(activity, cleanPath);
+                WebResourceResponse resp = tryLoadAsset(activity, "www/" + path);
+                if (resp != null) return resp;
+
+                // Fallback to index.html for SPA hashes/routes
+                if (!path.contains(".")) {
+                    resp = tryLoadAsset(activity, "www/index.html");
                     if (resp != null) return resp;
-
-                    if (!cleanPath.startsWith("www/")) {
-                        resp = tryLoadAsset(activity, "www/" + cleanPath);
-                        if (resp != null) return resp;
-                    } else {
-                        resp = tryLoadAsset(activity, cleanPath.substring(4));
-                        if (resp != null) return resp;
-                    }
                 }
             }
             return super.shouldInterceptRequest(view, request);
@@ -125,7 +160,7 @@ public class MainActivity extends Activity implements DownloadListener {
 
                 WebResourceResponse response = new WebResourceResponse(mime, "UTF-8", is);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    java.util.Map<String, String> headers = new java.util.HashMap<>();
+                    Map<String, String> headers = new HashMap<>();
                     headers.put("Access-Control-Allow-Origin", "*");
                     headers.put("Cache-Control", "no-cache");
                     response.setResponseHeaders(headers);
@@ -137,9 +172,22 @@ public class MainActivity extends Activity implements DownloadListener {
         }
 
         @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request != null && request.isForMainFrame()) {
+                Uri uri = request.getUrl();
+                if (uri != null && "shareboxzen.onrender.com".equalsIgnoreCase(uri.getHost())) {
+                    view.loadUrl(LOCAL_APP_URL);
+                    return;
+                }
+            }
+            super.onReceivedError(view, request, error);
+        }
+
+        @SuppressWarnings("deprecation")
+        @Override
         public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
-            if (failingUrl != null && failingUrl.startsWith("http")) {
-                view.loadUrl("file:///android_asset/www/index.html");
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M && failingUrl != null && failingUrl.contains("shareboxzen.onrender.com")) {
+                view.loadUrl(LOCAL_APP_URL);
             } else {
                 super.onReceivedError(view, errorCode, description, failingUrl);
             }
@@ -200,6 +248,9 @@ public class MainActivity extends Activity implements DownloadListener {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // MediaStore & Zero-RAM Native File Writer
+    // -------------------------------------------------------------------------
     public static class NativeSaveSession {
         public BufferedOutputStream bos;
         public Uri savedUri;
@@ -314,6 +365,23 @@ public class MainActivity extends Activity implements DownloadListener {
         @Override
         public void run() {
             Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    public static class EvalJsTask implements Runnable {
+        private final WebView webView;
+        private final String script;
+
+        public EvalJsTask(WebView webView, String script) {
+            this.webView = webView;
+            this.script = script;
+        }
+
+        @Override
+        public void run() {
+            if (webView != null) {
+                webView.evaluateJavascript(script, null);
+            }
         }
     }
 
@@ -458,12 +526,11 @@ public class MainActivity extends Activity implements DownloadListener {
             try {
                 String currentUrl = url;
                 if (currentUrl != null && currentUrl.startsWith("/")) {
-                    currentUrl = "https://shareboxzen.onrender.com" + currentUrl;
+                    currentUrl = REMOTE_APP_URL + currentUrl;
                 }
 
                 activity.runOnUiThread(new ToastMessageTask(activity, "⚡ High-speed download started: " + fileName));
 
-                // Follow up to 5 HTTP redirects (including 302 to Supabase CDN)
                 for (int hop = 0; hop < 5; hop++) {
                     URL parsedUrl = new URL(currentUrl);
                     conn = (HttpURLConnection) parsedUrl.openConnection();
@@ -498,7 +565,7 @@ public class MainActivity extends Activity implements DownloadListener {
 
                 session = openMediaStoreSession(activity, fileName, mimeType);
                 InputStream in = new BufferedInputStream(conn.getInputStream(), 262144);
-                byte[] buf = new byte[262144]; // 256KB zero-RAM streaming buffer
+                byte[] buf = new byte[262144];
                 int read;
                 while ((read = in.read(buf)) != -1) {
                     session.bos.write(buf, 0, read);
@@ -514,6 +581,835 @@ public class MainActivity extends Activity implements DownloadListener {
             } finally {
                 if (conn != null) conn.disconnect();
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // True Zero-Internet Native Offline Wi-Fi / Hotspot P2P Engine
+    // UDP Discovery (45454) + Direct TCP/HTTP File Transfer Server (45455)
+    // -------------------------------------------------------------------------
+    public static class OfflinePeer {
+        public String id;
+        public String name;
+        public String deviceType;
+        public String ip;
+        public int port;
+        public long lastSeen;
+    }
+
+    public static class OfferResponseWaiter {
+        public final CountDownLatch latch = new CountDownLatch(1);
+        public volatile boolean accepted = false;
+    }
+
+    public static class OfflineNearbyEngine {
+        public static final int UDP_PORT = 45454;
+        public static final int HTTP_PORT = 45455;
+
+        private final MainActivity activity;
+        private final String myId;
+        private volatile String myName;
+        private volatile boolean running = false;
+        private final ConcurrentHashMap<String, OfflinePeer> peers = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, OfferResponseWaiter> pendingOfferWaiters = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, OfflinePeer> incomingOffersFromPeer = new ConcurrentHashMap<>();
+        private final ExecutorService executor = Executors.newCachedThreadPool();
+
+        private DatagramSocket udpSocket;
+        private ServerSocket httpServer;
+        private WifiManager.MulticastLock multicastLock;
+
+        public OfflineNearbyEngine(MainActivity activity) {
+            this.activity = activity;
+            String model = (Build.MODEL != null && !Build.MODEL.isEmpty()) ? Build.MODEL : "Android";
+            String suffix = UUID.randomUUID().toString().substring(0, 4).toUpperCase();
+            this.myId = "offline_" + suffix + "_" + Math.abs(model.hashCode() % 9999);
+            this.myName = model;
+        }
+
+        public void setDeviceName(String name) {
+            if (name != null && !name.trim().isEmpty()) {
+                this.myName = name.trim();
+            }
+        }
+
+        public String getMyId() {
+            return myId;
+        }
+
+        public void start() {
+            if (running) return;
+            running = true;
+
+            try {
+                WifiManager wm = (WifiManager) activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    multicastLock = wm.createMulticastLock("ShareBoxZenP2PLock");
+                    multicastLock.setReferenceCounted(false);
+                    multicastLock.acquire();
+                }
+            } catch (Exception ignored) {}
+
+            executor.execute(new UdpListenerLoop(this));
+            executor.execute(new UdpBeaconLoop(this));
+            executor.execute(new HttpServerLoop(this));
+        }
+
+        public void stop() {
+            running = false;
+            try { if (udpSocket != null) udpSocket.close(); } catch (Exception ignored) {}
+            try { if (httpServer != null) httpServer.close(); } catch (Exception ignored) {}
+            try {
+                if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+            } catch (Exception ignored) {}
+            executor.shutdownNow();
+        }
+
+        public void triggerScanBurst() {
+            executor.execute(new UdpSingleBurstTask(this));
+        }
+
+        public String getLocalIpv4Address() {
+            try {
+                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                String fallbackIp = "";
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    NetworkInterface iface = ifaces.nextElement();
+                    if (!iface.isUp() || iface.isLoopback()) continue;
+                    String ifaceName = (iface.getName() != null) ? iface.getName().toLowerCase() : "";
+                    Enumeration<InetAddress> addrs = iface.getInetAddresses();
+                    while (addrs.hasMoreElements()) {
+                        InetAddress addr = addrs.nextElement();
+                        if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                            String ip = addr.getHostAddress();
+                            if (ifaceName.contains("wlan") || ifaceName.contains("ap") || ifaceName.contains("softap")
+                                    || ip.startsWith("192.168.")) {
+                                return ip;
+                            }
+                            if (fallbackIp.isEmpty() && (ip.startsWith("172.") || ip.startsWith("10."))) {
+                                fallbackIp = ip;
+                            }
+                        }
+                    }
+                }
+                return fallbackIp;
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        public String getLocalOfflineUrl() {
+            String ip = getLocalIpv4Address();
+            return (ip != null && !ip.isEmpty()) ? ("http://" + ip + ":" + HTTP_PORT) : "";
+        }
+
+        public String getPeersJson() {
+            long now = System.currentTimeMillis();
+            JSONArray arr = new JSONArray();
+            for (Map.Entry<String, OfflinePeer> e : peers.entrySet()) {
+                OfflinePeer p = e.getValue();
+                if (now - p.lastSeen > 8000) {
+                    peers.remove(e.getKey());
+                    continue;
+                }
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("id", p.id);
+                    obj.put("name", p.name + " (Wi-Fi / Hotspot Direct)");
+                    obj.put("deviceType", p.deviceType != null ? p.deviceType : "mobile");
+                    obj.put("ip", p.ip);
+                    obj.put("port", p.port);
+                    obj.put("offline", true);
+                    arr.put(obj);
+                } catch (Exception ignored) {}
+            }
+            return arr.toString();
+        }
+
+        private void pushPeersToJs() {
+            String json = getPeersJson();
+            activity.runOnUiThread(new EvalJsTask(activity.webView,
+                    "if(window.onNativeNearbyPeersUpdate) window.onNativeNearbyPeersUpdate(" + json + ");"));
+        }
+
+        public void sendUdpBeaconPacket(DatagramSocket sock) {
+            try {
+                JSONObject beacon = new JSONObject();
+                beacon.put("app", "shareboxzen");
+                beacon.put("id", myId);
+                beacon.put("name", myName);
+                beacon.put("deviceType", "mobile");
+                beacon.put("port", HTTP_PORT);
+                byte[] payload = beacon.toString().getBytes("UTF-8");
+
+                List<InetAddress> targets = new ArrayList<>();
+                try { targets.add(InetAddress.getByName("255.255.255.255")); } catch (Exception ignored) {}
+
+                // Add interface broadcast addresses
+                try {
+                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                    while (ifaces != null && ifaces.hasMoreElements()) {
+                        NetworkInterface iface = ifaces.nextElement();
+                        if (!iface.isUp() || iface.isLoopback()) continue;
+                        for (InterfaceAddress ia : iface.getInterfaceAddresses()) {
+                            InetAddress bcast = ia.getBroadcast();
+                            if (bcast != null && !targets.contains(bcast)) targets.add(bcast);
+                        }
+                    }
+                } catch (Exception ignored) {}
+
+                // Add DHCP Gateway IP (CRITICAL for Android Hotspot host discovery across client isolation!)
+                try {
+                    WifiManager wm = (WifiManager) activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        DhcpInfo dhcp = wm.getDhcpInfo();
+                        if (dhcp != null && dhcp.gateway != 0) {
+                            int gw = dhcp.gateway;
+                            String gwIp = (gw & 0xFF) + "." + ((gw >> 8) & 0xFF) + "." + ((gw >> 16) & 0xFF) + "." + ((gw >> 24) & 0xFF);
+                            if (!"0.0.0.0".equals(gwIp)) {
+                                InetAddress gwAddr = InetAddress.getByName(gwIp);
+                                if (!targets.contains(gwAddr)) targets.add(gwAddr);
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+
+                for (InetAddress target : targets) {
+                    try {
+                        DatagramPacket pkt = new DatagramPacket(payload, payload.length, target, UDP_PORT);
+                        sock.send(pkt);
+                    } catch (Exception ignored) {}
+                }
+            } catch (Exception ignored) {}
+        }
+
+        public void sendPairingRequest(final String peerId) {
+            executor.execute(new HttpJsonPostTask(this, peerId, "/p2p/pair-request", false, null, false));
+        }
+
+        public void sendPairingAccept(final String peerId, final boolean accepted) {
+            executor.execute(new HttpJsonPostTask(this, peerId, "/p2p/pair-accept", accepted, null, false));
+        }
+
+        public void respondToFileOffer(final String offerId, final boolean accepted) {
+            OfflinePeer peer = incomingOffersFromPeer.remove(offerId);
+            if (peer == null) return;
+            executor.execute(new HttpOfferResponseTask(this, peer, offerId, accepted));
+        }
+
+        public void streamUrisToPeer(final String peerId, final Uri[] uris) {
+            final OfflinePeer peer = peers.get(peerId);
+            if (peer == null || uris == null || uris.length == 0) {
+                activity.runOnUiThread(new ToastMessageTask(activity, "Offline peer disconnected or no file selected."));
+                return;
+            }
+            executor.execute(new StreamFilesToPeerTask(this, peer, uris));
+        }
+
+        private void handleIncomingUdpPacket(DatagramPacket pkt) {
+            try {
+                String raw = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), "UTF-8");
+                JSONObject obj = new JSONObject(raw);
+                if (!"shareboxzen".equals(obj.optString("app"))) return;
+                String id = obj.optString("id");
+                if (id.isEmpty() || myId.equals(id)) return;
+
+                String senderIp = pkt.getAddress().getHostAddress();
+                boolean isNew = !peers.containsKey(id);
+                OfflinePeer p = peers.get(id);
+                if (p == null) p = new OfflinePeer();
+                p.id = id;
+                p.name = obj.optString("name", "Android Device");
+                p.deviceType = obj.optString("deviceType", "mobile");
+                p.ip = senderIp;
+                p.port = obj.optInt("port", HTTP_PORT);
+                p.lastSeen = System.currentTimeMillis();
+                peers.put(id, p);
+
+                // If newly heard or pinged unicast, immediately reply unicast so hotspot host <-> client pair instantly
+                if (isNew && !obj.optBoolean("isReply", false) && udpSocket != null) {
+                    try {
+                        JSONObject reply = new JSONObject();
+                        reply.put("app", "shareboxzen");
+                        reply.put("id", myId);
+                        reply.put("name", myName);
+                        reply.put("deviceType", "mobile");
+                        reply.put("port", HTTP_PORT);
+                        reply.put("isReply", true);
+                        byte[] rb = reply.toString().getBytes("UTF-8");
+                        udpSocket.send(new DatagramPacket(rb, rb.length, pkt.getAddress(), UDP_PORT));
+                    } catch (Exception ignored) {}
+                }
+
+                pushPeersToJs();
+            } catch (Exception ignored) {}
+        }
+
+        private String httpPostJson(String targetUrl, JSONObject body) throws Exception {
+            HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(10000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            byte[] bytes = body.toString().getBytes("UTF-8");
+            conn.setFixedLengthStreamingMode(bytes.length);
+            OutputStream os = conn.getOutputStream();
+            os.write(bytes);
+            os.close();
+            int code = conn.getResponseCode();
+            conn.disconnect();
+            if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+            return "OK";
+        }
+    }
+
+    public static class UdpListenerLoop implements Runnable {
+        private final OfflineNearbyEngine engine;
+
+        public UdpListenerLoop(OfflineNearbyEngine engine) {
+            this.engine = engine;
+        }
+
+        @Override
+        public void run() {
+            try {
+                engine.udpSocket = new DatagramSocket(null);
+                engine.udpSocket.setReuseAddress(true);
+                engine.udpSocket.setBroadcast(true);
+                engine.udpSocket.bind(new InetSocketAddress(OfflineNearbyEngine.UDP_PORT));
+
+                byte[] buf = new byte[4096];
+                while (engine.running) {
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    engine.udpSocket.receive(pkt);
+                    engine.handleIncomingUdpPacket(pkt);
+                }
+            } catch (Exception e) {
+                Log.w("ShareBoxZen", "UDP listener stopped: " + e.getMessage());
+            }
+        }
+    }
+
+    public static class UdpBeaconLoop implements Runnable {
+        private final OfflineNearbyEngine engine;
+
+        public UdpBeaconLoop(OfflineNearbyEngine engine) {
+            this.engine = engine;
+        }
+
+        @Override
+        public void run() {
+            while (engine.running) {
+                try {
+                    if (engine.udpSocket != null && !engine.udpSocket.isClosed()) {
+                        engine.sendUdpBeaconPacket(engine.udpSocket);
+                    }
+                    engine.pushPeersToJs();
+                    Thread.sleep(1500);
+                } catch (InterruptedException ie) {
+                    break;
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public static class UdpSingleBurstTask implements Runnable {
+        private final OfflineNearbyEngine engine;
+
+        public UdpSingleBurstTask(OfflineNearbyEngine engine) {
+            this.engine = engine;
+        }
+
+        @Override
+        public void run() {
+            if (engine.udpSocket != null && !engine.udpSocket.isClosed()) {
+                engine.sendUdpBeaconPacket(engine.udpSocket);
+            }
+            engine.pushPeersToJs();
+        }
+    }
+
+    public static class HttpJsonPostTask implements Runnable {
+        private final OfflineNearbyEngine engine;
+        private final String peerId;
+        private final String endpoint;
+        private final boolean accepted;
+        private final String offerId;
+        private final boolean includeOffer;
+
+        public HttpJsonPostTask(OfflineNearbyEngine engine, String peerId, String endpoint, boolean accepted, String offerId, boolean includeOffer) {
+            this.engine = engine;
+            this.peerId = peerId;
+            this.endpoint = endpoint;
+            this.accepted = accepted;
+            this.offerId = offerId;
+            this.includeOffer = includeOffer;
+        }
+
+        @Override
+        public void run() {
+            OfflinePeer peer = engine.peers.get(peerId);
+            if (peer == null) return;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("fromId", engine.myId);
+                payload.put("fromName", engine.myName);
+                payload.put("fromIp", engine.getLocalIpv4Address());
+                payload.put("fromPort", OfflineNearbyEngine.HTTP_PORT);
+                payload.put("deviceType", "mobile");
+                if ("/p2p/pair-accept".equals(endpoint)) {
+                    payload.put("accepted", accepted);
+                }
+                if (includeOffer) {
+                    payload.put("offerId", offerId);
+                    payload.put("accepted", accepted);
+                }
+                engine.httpPostJson("http://" + peer.ip + ":" + peer.port + endpoint, payload);
+            } catch (Exception e) {
+                engine.activity.runOnUiThread(new ToastMessageTask(engine.activity, "Could not reach peer on Wi-Fi: " + e.getMessage()));
+            }
+        }
+    }
+
+    public static class HttpOfferResponseTask implements Runnable {
+        private final OfflineNearbyEngine engine;
+        private final OfflinePeer peer;
+        private final String offerId;
+        private final boolean accepted;
+
+        public HttpOfferResponseTask(OfflineNearbyEngine engine, OfflinePeer peer, String offerId, boolean accepted) {
+            this.engine = engine;
+            this.peer = peer;
+            this.offerId = offerId;
+            this.accepted = accepted;
+        }
+
+        @Override
+        public void run() {
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("offerId", offerId);
+                payload.put("accepted", accepted);
+                engine.httpPostJson("http://" + peer.ip + ":" + peer.port + "/p2p/file-response", payload);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static class StreamFilesToPeerTask implements Runnable {
+        private final OfflineNearbyEngine engine;
+        private final OfflinePeer peer;
+        private final Uri[] uris;
+
+        public StreamFilesToPeerTask(OfflineNearbyEngine engine, OfflinePeer peer, Uri[] uris) {
+            this.engine = engine;
+            this.peer = peer;
+            this.uris = uris;
+        }
+
+        @Override
+        public void run() {
+            ContentResolver resolver = engine.activity.getContentResolver();
+            for (Uri uri : uris) {
+                if (uri == null) continue;
+                String fileName = "shared_file";
+                long fileSize = -1;
+                Cursor cursor = null;
+                try {
+                    cursor = resolver.query(uri, null, null, null, null);
+                    if (cursor != null && cursor.moveToFirst()) {
+                        int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (nameIdx != -1 && cursor.getString(nameIdx) != null) fileName = cursor.getString(nameIdx);
+                        int sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                        if (sizeIdx != -1) fileSize = cursor.getLong(sizeIdx);
+                    }
+                } catch (Exception ignored) {} finally {
+                    if (cursor != null) cursor.close();
+                }
+
+                String mime = resolveMimeType(fileName, resolver.getType(uri));
+                String offerId = "off_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 6);
+                OfferResponseWaiter waiter = new OfferResponseWaiter();
+                engine.pendingOfferWaiters.put(offerId, waiter);
+
+                try {
+                    JSONObject offer = new JSONObject();
+                    offer.put("offerId", offerId);
+                    offer.put("fromId", engine.myId);
+                    offer.put("fromName", engine.myName);
+                    offer.put("fromIp", engine.getLocalIpv4Address());
+                    offer.put("fromPort", OfflineNearbyEngine.HTTP_PORT);
+                    offer.put("name", fileName);
+                    offer.put("size", Math.max(0, fileSize));
+                    offer.put("mime", mime);
+
+                    engine.httpPostJson("http://" + peer.ip + ":" + peer.port + "/p2p/file-offer", offer);
+                    engine.activity.runOnUiThread(new ToastMessageTask(engine.activity, "Waiting for " + peer.name + " to accept " + fileName + "..."));
+
+                    boolean gotReply = waiter.latch.await(60, TimeUnit.SECONDS);
+                    engine.pendingOfferWaiters.remove(offerId);
+                    if (!gotReply || !waiter.accepted) {
+                        engine.activity.runOnUiThread(new ToastMessageTask(engine.activity, "Peer declined or timed out for " + fileName));
+                        continue;
+                    }
+
+                    // Stream straight from ContentResolver -> peer's HTTP server with 256KB buffer
+                    String uploadUrl = "http://" + peer.ip + ":" + peer.port + "/p2p/upload?name="
+                            + URLEncoder.encode(fileName, "UTF-8")
+                            + "&size=" + Math.max(0, fileSize)
+                            + "&mime=" + URLEncoder.encode(mime, "UTF-8");
+
+                    HttpURLConnection conn = (HttpURLConnection) new URL(uploadUrl).openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(120000);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/octet-stream");
+                    if (fileSize > 0) {
+                        conn.setFixedLengthStreamingMode(fileSize);
+                    } else {
+                        conn.setChunkedStreamingMode(262144);
+                    }
+
+                    InputStream in = new BufferedInputStream(resolver.openInputStream(uri), 262144);
+                    OutputStream out = new BufferedOutputStream(conn.getOutputStream(), 262144);
+
+                    byte[] buf = new byte[262144];
+                    long sent = 0;
+                    long startTime = System.currentTimeMillis();
+                    long lastUi = 0;
+                    int r;
+                    while ((r = in.read(buf)) != -1) {
+                        out.write(buf, 0, r);
+                        sent += r;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi >= 200) {
+                            lastUi = now;
+                            pushProgress(engine.activity, fileName, sent, fileSize, startTime);
+                        }
+                    }
+                    out.flush();
+                    out.close();
+                    in.close();
+                    pushProgress(engine.activity, fileName, sent, Math.max(fileSize, sent), startTime);
+
+                    int code = conn.getResponseCode();
+                    conn.disconnect();
+                    if (code < 200 || code >= 300) throw new Exception("Upload HTTP " + code);
+
+                    JSONObject done = new JSONObject();
+                    done.put("fileName", fileName);
+                    done.put("size", sent);
+                    done.put("direction", "sent");
+                    engine.activity.runOnUiThread(new EvalJsTask(engine.activity.webView,
+                            "if(window.onNativeNearbyComplete) window.onNativeNearbyComplete(" + done.toString() + ");"));
+                } catch (Exception e) {
+                    engine.pendingOfferWaiters.remove(offerId);
+                    engine.activity.runOnUiThread(new ToastMessageTask(engine.activity, "Offline send failed: " + e.getMessage()));
+                }
+            }
+        }
+
+        private void pushProgress(MainActivity act, String name, long sent, long total, long startTime) {
+            try {
+                long elapsedMs = Math.max(1, System.currentTimeMillis() - startTime);
+                double speedBps = (sent * 1000.0) / elapsedMs;
+                double speedMbps = speedBps / (1024.0 * 1024.0);
+                int pct = total > 0 ? Math.min(100, (int) Math.round((sent * 100.0) / total)) : 0;
+                long remSec = (total > sent && speedBps > 0) ? (long) Math.ceil((total - sent) / speedBps) : 0;
+
+                JSONObject st = new JSONObject();
+                st.put("mode", "⚡ Zero-Internet Wi-Fi Direct");
+                st.put("fileName", name);
+                st.put("percent", pct);
+                st.put("speed", String.format(java.util.Locale.US, "%.1f MB/s", speedMbps));
+                st.put("eta", remSec > 0 ? remSec + "s" : "Finishing...");
+                st.put("sha256Status", "Direct TCP Stream");
+                act.runOnUiThread(new EvalJsTask(act.webView,
+                        "if(window.onNativeNearbyProgress) window.onNativeNearbyProgress(" + st.toString() + ");"));
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static class HttpServerLoop implements Runnable {
+        private final OfflineNearbyEngine engine;
+
+        public HttpServerLoop(OfflineNearbyEngine engine) {
+            this.engine = engine;
+        }
+
+        @Override
+        public void run() {
+            try {
+                engine.httpServer = new ServerSocket();
+                engine.httpServer.setReuseAddress(true);
+                engine.httpServer.bind(new InetSocketAddress(OfflineNearbyEngine.HTTP_PORT));
+                while (engine.running) {
+                    Socket client = engine.httpServer.accept();
+                    engine.executor.execute(new HttpConnectionHandler(engine, client));
+                }
+            } catch (Exception e) {
+                Log.w("ShareBoxZen", "Offline HTTP server stopped: " + e.getMessage());
+            }
+        }
+    }
+
+    public static class HttpConnectionHandler implements Runnable {
+        private final OfflineNearbyEngine engine;
+        private final Socket socket;
+
+        public HttpConnectionHandler(OfflineNearbyEngine engine, Socket socket) {
+            this.engine = engine;
+            this.socket = socket;
+        }
+
+        @Override
+        public void run() {
+            try {
+                socket.setSoTimeout(60000);
+                InputStream rawIn = new BufferedInputStream(socket.getInputStream(), 262144);
+                OutputStream rawOut = socket.getOutputStream();
+
+                // Read HTTP headers up to \r\n\r\n
+                ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+                int prev4 = 0;
+                int b;
+                while ((b = rawIn.read()) != -1) {
+                    headerBuf.write(b);
+                    prev4 = ((prev4 << 8) | (b & 0xFF));
+                    if (prev4 == 0x0D0A0D0A) break;
+                    if (headerBuf.size() > 32768) return;
+                }
+                String headerStr = headerBuf.toString("ISO-8859-1");
+                String[] lines = headerStr.split("\r\n");
+                if (lines.length == 0) return;
+
+                String[] reqParts = lines[0].split(" ");
+                if (reqParts.length < 2) return;
+                String method = reqParts[0];
+                String fullPath = reqParts[1];
+                String pathOnly = fullPath.contains("?") ? fullPath.substring(0, fullPath.indexOf("?")) : fullPath;
+                String queryStr = fullPath.contains("?") ? fullPath.substring(fullPath.indexOf("?") + 1) : "";
+
+                long contentLength = -1;
+                for (int i = 1; i < lines.length; i++) {
+                    int colon = lines[i].indexOf(':');
+                    if (colon > 0) {
+                        String k = lines[i].substring(0, colon).trim().toLowerCase();
+                        String v = lines[i].substring(colon + 1).trim();
+                        if ("content-length".equals(k)) {
+                            try { contentLength = Long.parseLong(v); } catch (Exception ignored) {}
+                        }
+                    }
+                }
+
+                if ("GET".equals(method) && "/".equals(pathOnly)) {
+                    String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>ShareBoxZen Offline</title>"
+                            + "<style>body{font-family:sans-serif;background:#000;color:#F8FAFC;text-align:center;padding:2rem;}a{display:inline-block;margin-top:1.5rem;padding:1rem 1.8rem;background:#38BDF8;color:#020617;text-decoration:none;border-radius:12px;font-weight:700;}</style></head>"
+                            + "<body><h2>⚡ ShareBoxZen Zero-Internet Node</h2><p>Device: <strong>" + engine.myName + "</strong></p>"
+                            + "<p>Don't have the app on this phone? Download ShareBoxZen directly over this hotspot with zero mobile data:</p>"
+                            + "<a href='/ShareBoxZen.apk'>Download ShareBoxZen App (APK)</a></body></html>";
+                    sendHttpResponse(rawOut, 200, "text/html; charset=UTF-8", html.getBytes("UTF-8"));
+                    return;
+                }
+
+                if ("GET".equals(method) && "/ShareBoxZen.apk".equals(pathOnly)) {
+                    File apkFile = new File(engine.activity.getApplicationInfo().sourceDir);
+                    if (!apkFile.exists()) {
+                        sendHttpResponse(rawOut, 404, "text/plain", "APK unavailable".getBytes("UTF-8"));
+                        return;
+                    }
+                    String hdr = "HTTP/1.1 200 OK\r\n"
+                            + "Content-Type: application/vnd.android.package-archive\r\n"
+                            + "Content-Disposition: attachment; filename=\"ShareBoxZen.apk\"\r\n"
+                            + "Content-Length: " + apkFile.length() + "\r\n"
+                            + "Connection: close\r\n\r\n";
+                    rawOut.write(hdr.getBytes("ISO-8859-1"));
+                    FileInputStream fis = new FileInputStream(apkFile);
+                    byte[] fbuf = new byte[131072];
+                    int r;
+                    while ((r = fis.read(fbuf)) != -1) rawOut.write(fbuf, 0, r);
+                    fis.close();
+                    rawOut.flush();
+                    return;
+                }
+
+                if ("GET".equals(method) && "/p2p/ping".equals(pathOnly)) {
+                    JSONObject pong = new JSONObject();
+                    pong.put("ok", true);
+                    pong.put("id", engine.myId);
+                    pong.put("name", engine.myName);
+                    sendHttpResponse(rawOut, 200, "application/json", pong.toString().getBytes("UTF-8"));
+                    return;
+                }
+
+                if ("POST".equals(method) && "/p2p/upload".equals(pathOnly)) {
+                    Map<String, String> params = parseQueryParams(queryStr);
+                    String fileName = params.containsKey("name") ? params.get("name") : ("file_" + System.currentTimeMillis());
+                    long totalSize = params.containsKey("size") ? Long.parseLong(params.get("size")) : contentLength;
+                    String mime = params.containsKey("mime") ? params.get("mime") : resolveMimeType(fileName, "");
+
+                    NativeSaveSession session = openMediaStoreSession(engine.activity, fileName, mime);
+                    byte[] buf = new byte[262144];
+                    long received = 0;
+                    long startTime = System.currentTimeMillis();
+                    long lastUi = 0;
+                    long remaining = contentLength;
+
+                    while (remaining != 0) {
+                        int toRead = (remaining > 0 && remaining < buf.length) ? (int) remaining : buf.length;
+                        int r = rawIn.read(buf, 0, toRead);
+                        if (r == -1) break;
+                        session.bos.write(buf, 0, r);
+                        received += r;
+                        if (remaining > 0) remaining -= r;
+
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi >= 200) {
+                            lastUi = now;
+                            long elapsed = Math.max(1, now - startTime);
+                            double speedMbps = ((received * 1000.0) / elapsed) / (1024.0 * 1024.0);
+                            int pct = totalSize > 0 ? Math.min(100, (int) Math.round((received * 100.0) / totalSize)) : 100;
+                            JSONObject st = new JSONObject();
+                            st.put("mode", "⚡ Zero-Internet Wi-Fi Direct");
+                            st.put("fileName", fileName);
+                            st.put("percent", pct);
+                            st.put("speed", String.format(java.util.Locale.US, "%.1f MB/s", speedMbps));
+                            st.put("eta", "Receiving...");
+                            st.put("sha256Status", "Direct Flash Stream");
+                            engine.activity.runOnUiThread(new EvalJsTask(engine.activity.webView,
+                                    "if(window.onNativeNearbyProgress) window.onNativeNearbyProgress(" + st.toString() + ");"));
+                        }
+                    }
+
+                    finalizeMediaStoreSession(engine.activity, session);
+                    engine.activity.runOnUiThread(new ToastAndOpenTask(engine.activity, session));
+
+                    JSONObject done = new JSONObject();
+                    done.put("fileName", fileName);
+                    done.put("size", received);
+                    done.put("direction", "received");
+                    engine.activity.runOnUiThread(new EvalJsTask(engine.activity.webView,
+                            "if(window.onNativeNearbyComplete) window.onNativeNearbyComplete(" + done.toString() + ");"));
+
+                    sendHttpResponse(rawOut, 200, "application/json", "{\"success\":true}".getBytes("UTF-8"));
+                    return;
+                }
+
+                // Read small JSON body for signaling endpoints
+                byte[] bodyBytes = new byte[contentLength > 0 && contentLength < 65536 ? (int) contentLength : 0];
+                int off = 0;
+                while (off < bodyBytes.length) {
+                    int r = rawIn.read(bodyBytes, off, bodyBytes.length - off);
+                    if (r == -1) break;
+                    off += r;
+                }
+                JSONObject json = bodyBytes.length > 0 ? new JSONObject(new String(bodyBytes, "UTF-8")) : new JSONObject();
+                String remoteIp = socket.getInetAddress().getHostAddress();
+
+                if ("POST".equals(method) && "/p2p/pair-request".equals(pathOnly)) {
+                    String fid = json.optString("fromId");
+                    String fname = json.optString("fromName", "Nearby Phone");
+                    int fport = json.optInt("fromPort", OfflineNearbyEngine.HTTP_PORT);
+                    String fip = json.optString("fromIp", remoteIp);
+                    if (fip.isEmpty()) fip = remoteIp;
+
+                    OfflinePeer p = new OfflinePeer();
+                    p.id = fid;
+                    p.name = fname;
+                    p.deviceType = json.optString("deviceType", "mobile");
+                    p.ip = fip;
+                    p.port = fport;
+                    p.lastSeen = System.currentTimeMillis();
+                    engine.peers.put(fid, p);
+                    engine.pushPeersToJs();
+
+                    JSONObject ev = new JSONObject();
+                    ev.put("id", fid);
+                    ev.put("name", fname + " (Wi-Fi / Hotspot Direct)");
+                    ev.put("deviceType", p.deviceType);
+                    engine.activity.runOnUiThread(new EvalJsTask(engine.activity.webView,
+                            "if(window.onNativeNearbyPairRequest) window.onNativeNearbyPairRequest(" + ev.toString() + ");"));
+                    sendHttpResponse(rawOut, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"));
+                } else if ("POST".equals(method) && "/p2p/pair-accept".equals(pathOnly)) {
+                    String fid = json.optString("fromId");
+                    String fname = json.optString("fromName", "Nearby Phone");
+                    boolean accepted = json.optBoolean("accepted", true);
+                    JSONObject ev = new JSONObject();
+                    ev.put("id", fid);
+                    ev.put("name", fname + " (Wi-Fi / Hotspot Direct)");
+                    ev.put("accepted", accepted);
+                    engine.activity.runOnUiThread(new EvalJsTask(engine.activity.webView,
+                            "if(window.onNativeNearbyPaired) window.onNativeNearbyPaired(" + ev.toString() + ");"));
+                    sendHttpResponse(rawOut, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"));
+                } else if ("POST".equals(method) && "/p2p/file-offer".equals(pathOnly)) {
+                    String fid = json.optString("fromId");
+                    String offerId = json.optString("offerId");
+                    OfflinePeer p = engine.peers.get(fid);
+                    if (p == null) {
+                        p = new OfflinePeer();
+                        p.id = fid;
+                        p.name = json.optString("fromName", "Nearby Phone");
+                        p.ip = json.optString("fromIp", remoteIp);
+                        if (p.ip.isEmpty()) p.ip = remoteIp;
+                        p.port = json.optInt("fromPort", OfflineNearbyEngine.HTTP_PORT);
+                        p.lastSeen = System.currentTimeMillis();
+                        engine.peers.put(fid, p);
+                    }
+                    engine.incomingOffersFromPeer.put(offerId, p);
+
+                    JSONObject ev = new JSONObject();
+                    ev.put("offerId", offerId);
+                    ev.put("fromId", fid);
+                    ev.put("fromName", json.optString("fromName", "Nearby Phone"));
+                    ev.put("name", json.optString("name", "File"));
+                    ev.put("size", json.optLong("size", 0));
+                    engine.activity.runOnUiThread(new EvalJsTask(engine.activity.webView,
+                            "if(window.onNativeNearbyFileOffer) window.onNativeNearbyFileOffer(" + ev.toString() + ");"));
+                    sendHttpResponse(rawOut, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"));
+                } else if ("POST".equals(method) && "/p2p/file-response".equals(pathOnly)) {
+                    String offerId = json.optString("offerId");
+                    OfferResponseWaiter w = engine.pendingOfferWaiters.get(offerId);
+                    if (w != null) {
+                        w.accepted = json.optBoolean("accepted", false);
+                        w.latch.countDown();
+                    }
+                    sendHttpResponse(rawOut, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"));
+                } else {
+                    sendHttpResponse(rawOut, 404, "text/plain", "Not Found".getBytes("UTF-8"));
+                }
+            } catch (Exception e) {
+                Log.w("ShareBoxZen", "P2P handler error: " + e.getMessage());
+            } finally {
+                try { socket.close(); } catch (Exception ignored) {}
+            }
+        }
+
+        private Map<String, String> parseQueryParams(String q) {
+            Map<String, String> map = new HashMap<>();
+            if (q == null || q.isEmpty()) return map;
+            for (String pair : q.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq > 0) {
+                    try {
+                        map.put(URLDecoder.decode(pair.substring(0, eq), "UTF-8"),
+                                URLDecoder.decode(pair.substring(eq + 1), "UTF-8"));
+                    } catch (Exception ignored) {}
+                }
+            }
+            return map;
+        }
+
+        private void sendHttpResponse(OutputStream out, int code, String mime, byte[] body) throws Exception {
+            String status = (code == 200) ? "200 OK" : (code == 404 ? "404 Not Found" : "500 Error");
+            String hdr = "HTTP/1.1 " + status + "\r\n"
+                    + "Content-Type: " + mime + "\r\n"
+                    + "Content-Length: " + body.length + "\r\n"
+                    + "Access-Control-Allow-Origin: *\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(hdr.getBytes("ISO-8859-1"));
+            out.write(body);
+            out.flush();
         }
     }
 
@@ -548,18 +1444,6 @@ public class MainActivity extends Activity implements DownloadListener {
                                                 context.startActivity(chooser);
                                             } catch (Exception ignored) {}
                                         }
-
-                                        int uriIdx = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI);
-                                        if (uriIdx != -1) {
-                                            String localUriStr = cursor.getString(uriIdx);
-                                            if (localUriStr != null) {
-                                                Uri localUri = Uri.parse(localUriStr);
-                                                String filePath = localUri.getPath();
-                                                if (filePath != null) {
-                                                    MediaScannerConnection.scanFile(context, new String[]{filePath}, new String[]{mime}, null);
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                                 cursor.close();
@@ -581,6 +1465,21 @@ public class MainActivity extends Activity implements DownloadListener {
         @Override
         public void run() {
             activity.openLastSavedFile();
+        }
+    }
+
+    public static class LaunchOfflinePickerTask implements Runnable {
+        private final MainActivity activity;
+        private final String peerId;
+
+        public LaunchOfflinePickerTask(MainActivity activity, String peerId) {
+            this.activity = activity;
+            this.peerId = peerId;
+        }
+
+        @Override
+        public void run() {
+            activity.launchOfflineP2PPicker(peerId);
         }
     }
 
@@ -639,6 +1538,51 @@ public class MainActivity extends Activity implements DownloadListener {
         public void openLastSavedFile() {
             activity.runOnUiThread(new OpenLastFileTask(activity));
         }
+
+        // Offline Zero-Internet Nearby Bridge Methods
+        @JavascriptInterface
+        public String getOfflineNearbyPeers() {
+            return activity.offlineEngine != null ? activity.offlineEngine.getPeersJson() : "[]";
+        }
+
+        @JavascriptInterface
+        public String getLocalOfflineUrl() {
+            return activity.offlineEngine != null ? activity.offlineEngine.getLocalOfflineUrl() : "";
+        }
+
+        @JavascriptInterface
+        public void setOfflineDeviceName(String name) {
+            if (activity.offlineEngine != null) activity.offlineEngine.setDeviceName(name);
+        }
+
+        @JavascriptInterface
+        public String refreshOfflineScan() {
+            if (activity.offlineEngine != null) {
+                activity.offlineEngine.triggerScanBurst();
+                return activity.offlineEngine.getPeersJson();
+            }
+            return "[]";
+        }
+
+        @JavascriptInterface
+        public void requestOfflinePairing(String peerId) {
+            if (activity.offlineEngine != null) activity.offlineEngine.sendPairingRequest(peerId);
+        }
+
+        @JavascriptInterface
+        public void acceptOfflinePairing(String peerId, boolean accepted) {
+            if (activity.offlineEngine != null) activity.offlineEngine.sendPairingAccept(peerId, accepted);
+        }
+
+        @JavascriptInterface
+        public void respondOfflineFileOffer(String offerId, boolean accepted) {
+            if (activity.offlineEngine != null) activity.offlineEngine.respondToFileOffer(offerId, accepted);
+        }
+
+        @JavascriptInterface
+        public void sendFileToOfflinePeer(String peerId) {
+            activity.runOnUiThread(new LaunchOfflinePickerTask(activity, peerId));
+        }
     }
 
     public static class NativeSecureStorageBridge {
@@ -660,49 +1604,47 @@ public class MainActivity extends Activity implements DownloadListener {
                     KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
                     keyStore.load(null);
                     if (!keyStore.containsAlias(KEY_ALIAS)) {
-                        KeyGenerator keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-                        keyGen.init(new KeyGenParameterSpec.Builder(
+                        KeyGenerator keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                        keyGenerator.init(new KeyGenParameterSpec.Builder(
                                 KEY_ALIAS,
                                 KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                                .setRandomizedEncryptionRequired(true)
                                 .build());
-                        keyGen.generateKey();
+                        keyGenerator.generateKey();
                     }
                 }
-            } catch (Exception ignored) {}
-        }
-
-        @JavascriptInterface
-        public boolean isNativeStorageAvailable() {
-            return true;
+            } catch (Exception e) {
+                Log.w("ShareBoxZen", "Keystore init notice: " + e.getMessage());
+            }
         }
 
         @JavascriptInterface
         public void setAuthToken(String token) {
-            if (token == null) return;
+            if (token == null || token.isEmpty()) {
+                clearAuthToken();
+                return;
+            }
             try {
+                SharedPreferences prefs = activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
                     keyStore.load(null);
                     SecretKey key = (SecretKey) keyStore.getKey(KEY_ALIAS, null);
-
                     Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
                     cipher.init(Cipher.ENCRYPT_MODE, key);
                     byte[] iv = cipher.getIV();
-                    byte[] cipherBytes = cipher.doFinal(token.getBytes("UTF-8"));
-
-                    SharedPreferences prefs = activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+                    byte[] encrypted = cipher.doFinal(token.getBytes("UTF-8"));
                     prefs.edit()
-                            .putString(PREF_TOKEN, Base64.encodeToString(cipherBytes, Base64.NO_WRAP))
+                            .putString(PREF_TOKEN, Base64.encodeToString(encrypted, Base64.NO_WRAP))
                             .putString(PREF_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
                             .apply();
                 } else {
-                    SharedPreferences prefs = activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
                     prefs.edit().putString(PREF_TOKEN, token).apply();
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w("ShareBoxZen", "Token store error: " + e.getMessage());
+            }
         }
 
         @JavascriptInterface
@@ -710,20 +1652,17 @@ public class MainActivity extends Activity implements DownloadListener {
             try {
                 SharedPreferences prefs = activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
                 String encToken = prefs.getString(PREF_TOKEN, null);
-                String encIv = prefs.getString(PREF_IV, null);
                 if (encToken == null) return null;
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && encIv != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    String ivStr = prefs.getString(PREF_IV, null);
+                    if (ivStr == null) return null;
                     KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
                     keyStore.load(null);
                     SecretKey key = (SecretKey) keyStore.getKey(KEY_ALIAS, null);
-
-                    byte[] iv = Base64.decode(encIv, Base64.NO_WRAP);
-                    byte[] cipherBytes = Base64.decode(encToken, Base64.NO_WRAP);
-
                     Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                    byte[] iv = Base64.decode(ivStr, Base64.NO_WRAP);
                     cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
-                    byte[] plainBytes = cipher.doFinal(cipherBytes);
+                    byte[] plainBytes = cipher.doFinal(Base64.decode(encToken, Base64.NO_WRAP));
                     return new String(plainBytes, "UTF-8");
                 } else {
                     return encToken;
@@ -757,6 +1696,9 @@ public class MainActivity extends Activity implements DownloadListener {
         setupClients();
         requestAppPermissions();
 
+        offlineEngine = new OfflineNearbyEngine(this);
+        offlineEngine.start();
+
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(new DownloadCompleteReceiver(), new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), Context.RECEIVER_EXPORTED);
@@ -767,10 +1709,32 @@ public class MainActivity extends Activity implements DownloadListener {
 
         Intent intent = getIntent();
         Uri data = intent != null ? intent.getData() : null;
-        if (data != null) {
+        if (data != null && isInternetLikelyConnected()) {
             webView.loadUrl(data.toString());
+        } else if (isInternetLikelyConnected()) {
+            webView.loadUrl(REMOTE_APP_URL);
         } else {
-            webView.loadUrl("https://shareboxzen.onrender.com");
+            // Zero-delay instant offline boot via hardened virtual HTTPS origin
+            webView.loadUrl(LOCAL_APP_URL);
+        }
+    }
+
+    private boolean isInternetLikelyConnected() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network nw = cm.getActiveNetwork();
+                if (nw == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(nw);
+                return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            } else {
+                NetworkInfo ni = cm.getActiveNetworkInfo();
+                return ni != null && ni.isConnected();
+            }
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -779,10 +1743,11 @@ public class MainActivity extends Activity implements DownloadListener {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
-        s.setAllowFileAccess(true);
+        // Hardened: Zero universal file URL access (eliminates Play Protect / iManager AV red flags!)
+        s.setAllowFileAccess(false);
         s.setAllowContentAccess(true);
-        s.setAllowFileAccessFromFileURLs(true);
-        s.setAllowUniversalAccessFromFileURLs(true);
+        s.setAllowFileAccessFromFileURLs(false);
+        s.setAllowUniversalAccessFromFileURLs(false);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
         s.setMediaPlaybackRequiresUserGesture(false);
@@ -795,6 +1760,20 @@ public class MainActivity extends Activity implements DownloadListener {
         webView.setDownloadListener(this);
         webView.addJavascriptInterface(new NativeFileBridge(this), "ShareBoxAndroid");
         webView.addJavascriptInterface(new NativeSecureStorageBridge(this), "ShareBoxAndroidSecureStorage");
+    }
+
+    public void launchOfflineP2PPicker(String peerId) {
+        this.pendingOfflinePeerTarget = peerId;
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(Intent.createChooser(intent, "Select Files for Wi-Fi / Hotspot Direct Send"), OFFLINE_P2P_PICKER_CODE);
+        } catch (Exception e) {
+            this.pendingOfflinePeerTarget = null;
+            Toast.makeText(this, "Unable to open picker: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
@@ -904,26 +1883,37 @@ public class MainActivity extends Activity implements DownloadListener {
         }
     }
 
+    private Uri[] extractResultUris(Intent data) {
+        if (data == null) return null;
+        ClipData clipData = data.getClipData();
+        if (clipData != null) {
+            ArrayList<Uri> uris = new ArrayList<>();
+            for (int i = 0; i < clipData.getItemCount(); i++) {
+                uris.add(clipData.getItemAt(i).getUri());
+            }
+            return uris.toArray(new Uri[0]);
+        } else if (data.getData() != null) {
+            return new Uri[]{ data.getData() };
+        }
+        return null;
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == FILE_CHOOSER_REQUEST_CODE) {
             if (fileUploadCallback == null) return;
-
-            Uri[] results = null;
-            if (resultCode == Activity.RESULT_OK && data != null) {
-                ClipData clipData = data.getClipData();
-                if (clipData != null) {
-                    ArrayList<Uri> uris = new ArrayList<>();
-                    for (int i = 0; i < clipData.getItemCount(); i++) {
-                        uris.add(clipData.getItemAt(i).getUri());
-                    }
-                    results = uris.toArray(new Uri[0]);
-                } else if (data.getData() != null) {
-                    results = new Uri[]{ data.getData() };
-                }
-            }
+            Uri[] results = (resultCode == Activity.RESULT_OK) ? extractResultUris(data) : null;
             fileUploadCallback.onReceiveValue(results);
             fileUploadCallback = null;
+        } else if (requestCode == OFFLINE_P2P_PICKER_CODE) {
+            String targetPeer = this.pendingOfflinePeerTarget;
+            this.pendingOfflinePeerTarget = null;
+            if (resultCode == Activity.RESULT_OK && targetPeer != null && offlineEngine != null) {
+                Uri[] uris = extractResultUris(data);
+                if (uris != null && uris.length > 0) {
+                    offlineEngine.streamUrisToPeer(targetPeer, uris);
+                }
+            }
         } else {
             super.onActivityResult(requestCode, resultCode, data);
         }
@@ -967,6 +1957,9 @@ public class MainActivity extends Activity implements DownloadListener {
 
     @Override
     protected void onDestroy() {
+        if (offlineEngine != null) {
+            offlineEngine.stop();
+        }
         if (webView != null) {
             webView.destroy();
         }

@@ -611,12 +611,12 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 // Dedicated Mobile APK Download Route with standard Android MIME & Attachment headers
-app.get(['/ShareBoxZen.apk', '/ShareBoxZen-v1.0.5.apk', '/download/apk', '/app.apk'], (req, res) => {
+app.get(['/ShareBoxZen.apk', '/ShareBoxZen-v1.0.6.apk', '/ShareBoxZen-v1.0.5.apk', '/download/apk', '/app.apk'], (req, res) => {
   const candidatePaths = [
-    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.5.apk'),
+    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.6.apk'),
     path.join(ROOT_DIR, 'ShareBoxZen.apk'),
     path.join(ROOT_DIR, 'public', 'ShareBoxZen.apk'),
-    path.join(__dirname, 'ShareBoxZen-v1.0.5.apk'),
+    path.join(__dirname, 'ShareBoxZen-v1.0.6.apk'),
     path.join(__dirname, 'ShareBoxZen.apk'),
     path.join(__dirname, 'public', 'ShareBoxZen.apk')
   ];

@@ -8,8 +8,12 @@
 // -----------------------------------------------------------------
 const DEFAULT_ZEN_SERVER = 'https://shareboxzen.onrender.com';
 
+function isBundledLocalOrigin() {
+  return window.location.protocol === 'file:' || window.location.hostname === 'local.shareboxzen.app';
+}
+
 function getActiveServerHost() {
-  if (window.location.protocol === 'file:') {
+  if (isBundledLocalOrigin()) {
     const saved = localStorage.getItem('zen_server_host');
     return (saved || DEFAULT_ZEN_SERVER).replace(/\/+$/, '');
   }
@@ -19,7 +23,7 @@ function getActiveServerHost() {
 function getPublicAppUrl() {
   if (typeof window !== 'undefined' && window.location) {
     const origin = window.location.origin;
-    if (origin && origin !== 'null' && !origin.startsWith('file:') && !origin.includes('localhost') && !origin.includes('127.0.0.1')) {
+    if (origin && origin !== 'null' && !origin.startsWith('file:') && window.location.hostname !== 'local.shareboxzen.app' && !origin.includes('localhost') && !origin.includes('127.0.0.1')) {
       return origin.replace(/\/+$/, '');
     }
   }
@@ -257,6 +261,9 @@ function setAuthenticatedUser(user, token, rememberMe = true) {
 
   storeAuthToken(token, rememberMe);
   localStorage.setItem('shareboxzen_has_account', 'true');
+  try {
+    if (user) localStorage.setItem('shareboxzen_cached_user', JSON.stringify(user));
+  } catch (e) {}
 
   const profileBadge = document.getElementById('header-user-profile');
   const avatarCircle = document.getElementById('header-avatar-circle');
@@ -282,16 +289,74 @@ function setAuthenticatedUser(user, token, rememberMe = true) {
 
   if (nearbyEngine && user) {
     nearbyEngine.deviceName = user.preferredDeviceName || `${user.name || user.username} (${user.zenId})`;
+    if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.setOfflineDeviceName === 'function') {
+      try { window.ShareBoxAndroid.setOfflineDeviceName(nearbyEngine.deviceName); } catch (e) {}
+    }
   }
 }
+
+window.enterOfflineNearbyMode = function(reasonText) {
+  const overlay = document.getElementById('auth-overlay');
+  const mainContent = document.getElementById('main-app-content');
+
+  let offlineUser = null;
+  try {
+    const raw = localStorage.getItem('shareboxzen_cached_user');
+    if (raw) offlineUser = JSON.parse(raw);
+  } catch (e) {}
+
+  currentUser = offlineUser || {
+    name: 'Offline Device',
+    username: 'nearby_offline',
+    zenId: 'OFFLINE-' + Math.floor(1000 + Math.random() * 9000)
+  };
+
+  if (overlay) {
+    overlay.classList.add('hidden');
+    overlay.style.setProperty('display', 'none', 'important');
+  }
+  if (mainContent) {
+    mainContent.classList.add('authenticated');
+    mainContent.style.setProperty('display', 'block', 'important');
+  }
+
+  const networkBadge = document.getElementById('network-status-text');
+  if (networkBadge) {
+    networkBadge.textContent = 'Offline Wi-Fi / Hotspot P2P';
+  }
+
+  if (typeof window.switchSendMode === 'function') {
+    window.switchSendMode('nearby');
+  }
+  initNearbyEngine();
+  if (nearbyEngine && typeof nearbyEngine.scanOfflinePeers === 'function') {
+    nearbyEngine.scanOfflinePeers();
+  }
+  if (typeof showToast === 'function') {
+    showToast(reasonText || 'Offline Nearby Share active — works with zero internet via Wi-Fi / Hotspot!', 'info');
+  }
+};
 
 async function initAuthSystem() {
   const overlay = document.getElementById('auth-overlay');
   const mainContent = document.getElementById('main-app-content');
+  setupAuthEventListeners();
 
   const storedToken = getStoredAuthToken();
-  
+  const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
   if (storedToken) {
+    if (isOfflineNow) {
+      try {
+        const cachedRaw = localStorage.getItem('shareboxzen_cached_user');
+        if (cachedRaw) {
+          setAuthenticatedUser(JSON.parse(cachedRaw), storedToken, true);
+          showToast('Offline mode active — Nearby Share ready without internet!', 'info');
+          return;
+        }
+      } catch (e) {}
+    }
+
     try {
       const res = await fetch('/api/auth/me', {
         headers: { 'Authorization': `Bearer ${storedToken}` }
@@ -304,8 +369,21 @@ async function initAuthSystem() {
         clearStoredAuthToken();
       }
     } catch (e) {
-      console.warn('[Auth] Session check failed:', e);
+      console.warn('[Auth] Session check failed (network/offline):', e);
+      try {
+        const cachedRaw = localStorage.getItem('shareboxzen_cached_user');
+        if (cachedRaw) {
+          setAuthenticatedUser(JSON.parse(cachedRaw), storedToken, true);
+          showToast('Offline mode active — Nearby Share ready without internet!', 'info');
+          return;
+        }
+      } catch (err) {}
     }
+  }
+
+  if (isOfflineNow && window.ShareBoxAndroid) {
+    window.enterOfflineNearbyMode('No internet detected — launched Offline Nearby Share automatically!');
+    return;
   }
 
   // Ensure dashboard remains strictly hidden until authenticated
@@ -324,8 +402,6 @@ async function initAuthSystem() {
   } else {
     showAuthView('register');
   }
-
-  setupAuthEventListeners();
 }
 
 function setupAuthEventListeners() {
@@ -1154,29 +1230,41 @@ function initTabs() {
 // Network Info & Host Connectivity
 // -----------------------------------------------------------------
 async function initNetworkInfo() {
+  const localUrlEl = document.getElementById('nearby-local-url');
+  const networkBadge = document.getElementById('network-status-text');
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const offlineUrl = (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.getLocalOfflineUrl === 'function')
+      ? window.ShareBoxAndroid.getLocalOfflineUrl()
+      : '';
+    if (networkBadge) networkBadge.textContent = 'Offline Wi-Fi / Hotspot P2P';
+    if (localUrlEl) localUrlEl.textContent = offlineUrl || 'Turn on Wi-Fi or Hotspot for Offline P2P';
+    return;
+  }
+
   try {
     const res = await fetch('/api/info');
     const data = await res.json();
     const publicUrl = getPublicAppUrl();
-    const displayUrl = (window.location.protocol !== 'file:' && !window.location.hostname.includes('localhost') && !window.location.hostname.includes('127.0.0.1'))
+    const displayUrl = (!isBundledLocalOrigin() && !window.location.hostname.includes('localhost') && !window.location.hostname.includes('127.0.0.1'))
       ? publicUrl
       : (data.networkUrl || publicUrl);
 
-    const networkBadge = document.getElementById('network-status-text');
     if (networkBadge) {
       networkBadge.textContent = `Online: ${displayUrl}`;
     }
-    const localUrlEl = document.getElementById('nearby-local-url');
     if (localUrlEl) {
       localUrlEl.textContent = displayUrl;
     }
     const qrImg = document.getElementById('nearby-qr-image');
     if (qrImg) {
-      const qrApiBase = (window.location.protocol === 'file:' ? getActiveServerHost() : '');
+      const qrApiBase = (isBundledLocalOrigin() ? getActiveServerHost() : '');
       qrImg.src = `${qrApiBase}/api/qr?text=${encodeURIComponent(displayUrl)}&size=320`;
     }
   } catch (err) {
     console.warn('Network info fetch error:', err);
+    if (localUrlEl && window.ShareBoxAndroid && typeof window.ShareBoxAndroid.getLocalOfflineUrl === 'function') {
+      localUrlEl.textContent = window.ShareBoxAndroid.getLocalOfflineUrl() || 'Offline LAN P2P Ready';
+    }
   }
 }
 
@@ -1253,6 +1341,16 @@ window.switchSendMode = function(mode) {
 // -----------------------------------------------------------------
 
 function initNearbyEngine() {
+  if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.getLocalOfflineUrl === 'function') {
+    try {
+      const localUrlEl = document.getElementById('nearby-local-url');
+      const localOfflineUrl = window.ShareBoxAndroid.getLocalOfflineUrl();
+      if (localUrlEl && localOfflineUrl && (navigator.onLine === false || localUrlEl.textContent.includes('Loading'))) {
+        localUrlEl.textContent = localOfflineUrl;
+      }
+    } catch (e) {}
+  }
+
   if (!nearbyEngine) {
     const devName = currentUser ? (currentUser.preferredDeviceName || `${currentUser.name || currentUser.username} (${currentUser.zenId})`) : `Device-${Math.floor(1000 + Math.random() * 9000)}`;
 
@@ -1264,7 +1362,7 @@ function initNearbyEngine() {
         const hostUrl = getPublicAppUrl();
         const pairUrl = `${hostUrl}/#send?mode=nearby&pair=${encodeURIComponent(myClientId)}`;
         if (qrImg) {
-          const qrApiBase = (window.location.protocol === 'file:' ? getActiveServerHost() : '');
+          const qrApiBase = (isBundledLocalOrigin() ? getActiveServerHost() : '');
           qrImg.src = `${qrApiBase}/api/qr?text=${encodeURIComponent(pairUrl)}&size=320`;
         }
       },
@@ -1335,7 +1433,18 @@ function initNearbyEngine() {
     const btnRefreshNearby = document.getElementById('btn-refresh-nearby');
 
     if (btnPickFile && nearbyFileInput) {
-      btnPickFile.addEventListener('click', () => nearbyFileInput.click());
+      btnPickFile.addEventListener('click', () => {
+        if (
+          nearbyEngine &&
+          (nearbyEngine.activePeerIsOffline || nearbyEngine.isOfflinePeer(nearbyEngine.activePeerId)) &&
+          window.ShareBoxAndroid &&
+          typeof window.ShareBoxAndroid.sendFileToOfflinePeer === 'function'
+        ) {
+          window.ShareBoxAndroid.sendFileToOfflinePeer(nearbyEngine.activePeerId);
+          return;
+        }
+        nearbyFileInput.click();
+      });
       nearbyFileInput.addEventListener('change', (e) => {
         if (e.target.files.length > 0) {
           const files = Array.from(e.target.files);
@@ -1352,6 +1461,7 @@ function initNearbyEngine() {
           try { nearbyEngine.peerConnection.close(); } catch (e) {}
         }
         nearbyEngine.activePeerId = null;
+        nearbyEngine.activePeerIsOffline = false;
         document.getElementById('nearby-paired-banner').style.display = 'none';
         showToast('Peer disconnected.', 'info');
       });
@@ -1359,10 +1469,13 @@ function initNearbyEngine() {
 
     if (btnRefreshNearby) {
       btnRefreshNearby.addEventListener('click', () => {
-        if (nearbyEngine.ws && nearbyEngine.ws.readyState === WebSocket.OPEN) {
+        if (nearbyEngine && typeof nearbyEngine.scanOfflinePeers === 'function') {
+          nearbyEngine.scanOfflinePeers();
+        }
+        if (nearbyEngine && nearbyEngine.ws && nearbyEngine.ws.readyState === WebSocket.OPEN) {
           nearbyEngine.ws.send(JSON.stringify({ type: 'get-nearby-devices' }));
         }
-        showToast('Scanning for nearby devices on local network...', 'info');
+        showToast('Scanning for nearby devices on Wi-Fi / Hotspot...', 'info');
       });
     }
   }
@@ -1409,7 +1522,9 @@ function renderNearbyDevicesList(devices) {
         <div>
           <div style="font-weight: 700; color: var(--text-main); font-size: 0.92rem;">${escapeHTML(dev.name)}</div>
           <div style="font-size: 0.76rem; color: var(--text-secondary); margin-top: 2px;">
-            ${escapeHTML(dev.deviceType.toUpperCase())} • ${isPaired ? '<span style="color:var(--state-success); font-weight:600;">Directly Paired</span>' : 'Available for Zero-Internet Transfer'}
+            ${escapeHTML((dev.deviceType || 'device').toUpperCase())} • ${isPaired
+              ? '<span style="color:var(--state-success); font-weight:600;">Directly Paired</span>'
+              : (dev.offline ? '<span style="color:var(--state-success); font-weight:600;">Zero-Internet Wi-Fi/Hotspot Direct</span>' : 'Available for Zero-Internet Transfer')}
           </div>
         </div>
       </div>
@@ -1852,7 +1967,7 @@ async function startSendFilesQueue() {
 
     const qrImg = document.getElementById('complete-qr-img');
     if (qrImg) {
-      const qrApiBase = (window.location.protocol === 'file:' ? getActiveServerHost() : '');
+      const qrApiBase = (isBundledLocalOrigin() ? getActiveServerHost() : '');
       qrImg.src = `${qrApiBase}/api/qr?text=${encodeURIComponent(shareUrl)}&size=340&t=${Date.now()}`;
     }
 

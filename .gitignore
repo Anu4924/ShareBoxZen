@@ -23,3 +23,4 @@ ShareBoxZen-Server.exe
 .DS_Store
 Thumbs.db
 *.idsig
+*.keystore

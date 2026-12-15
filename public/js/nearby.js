@@ -17,8 +17,11 @@ class ZenNearby {
     this.deviceName = options.deviceName || `Device-${Math.floor(1000 + Math.random() * 9000)}`;
     this.deviceType = this.detectDeviceType();
     this.nearbyDevices = [];
+    this.cloudDevices = [];
+    this.offlinePeers = [];
     this.activePeerId = null;
     this.activePeerName = null;
+    this.activePeerIsOffline = false;
     this.peerConnection = null;
 
     // 4x Parallel DataChannel Pool
@@ -58,6 +61,7 @@ class ZenNearby {
     this.onFileReceived = options.onFileReceived || (() => {});
     this.onLog = options.onLog || console.log;
 
+    this.registerNativeOfflineHooks();
     this.connectSignaling();
   }
 
@@ -70,7 +74,11 @@ class ZenNearby {
   }
 
   resolveApiBase() {
-    if (window.location.protocol === 'file:' || (window.location.host && window.location.host.includes('172.31.91.45'))) {
+    if (
+      window.location.protocol === 'file:' ||
+      window.location.hostname === 'local.shareboxzen.app' ||
+      (window.location.host && window.location.host.includes('172.31.91.45'))
+    ) {
       if (typeof getActiveServerHost === 'function' && getActiveServerHost()) {
         return getActiveServerHost();
       }
@@ -83,10 +91,22 @@ class ZenNearby {
   }
 
   connectSignaling() {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.onLog('[Nearby] Zero-internet mode: scanning local Wi-Fi / Hotspot P2P peers...');
+      this.scanOfflinePeers();
+      setTimeout(() => this.connectSignaling(), 5000);
+      return;
+    }
+
     let wsHost = window.location.host;
     let protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 
-    if (!wsHost || window.location.protocol === 'file:' || wsHost.includes('172.31.91.45')) {
+    if (
+      !wsHost ||
+      window.location.protocol === 'file:' ||
+      window.location.hostname === 'local.shareboxzen.app' ||
+      wsHost.includes('172.31.91.45')
+    ) {
       const activeHost = this.resolveApiBase() || 'https://shareboxzen.onrender.com';
       try {
         const parsed = new URL(activeHost);
@@ -125,8 +145,11 @@ class ZenNearby {
     };
 
     this.ws.onclose = () => {
-      this.onLog('[Nearby] Signaling closed. Reconnecting in 2s...');
-      setTimeout(() => this.connectSignaling(), 2000);
+      const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+      this.onLog(online
+        ? '[Nearby] Signaling closed. Reconnecting in 2s...'
+        : '[Nearby] Offline LAN/Hotspot P2P active (cloud signaling paused).');
+      setTimeout(() => this.connectSignaling(), online ? 2000 : 5000);
     };
   }
 
@@ -139,8 +162,8 @@ class ZenNearby {
         break;
 
       case 'nearby-devices-update':
-        this.nearbyDevices = (msg.devices || []).filter(d => d.id !== this.clientId);
-        this.onDevicesUpdated(this.nearbyDevices);
+        this.cloudDevices = (msg.devices || []).filter(d => d.id !== this.clientId);
+        this.mergeAndEmitDevices();
         break;
 
       case 'pairing-requested': {
@@ -227,11 +250,26 @@ class ZenNearby {
     }
   }
 
+  isOfflinePeer(deviceId) {
+    return typeof deviceId === 'string' && deviceId.startsWith('offline_');
+  }
+
   requestPairing(targetDeviceId) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      alert('Signaling is not connected yet. Please wait 2 seconds or check network.');
+    if (this.isOfflinePeer(targetDeviceId)) {
+      if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.requestOfflinePairing === 'function') {
+        window.ShareBoxAndroid.requestOfflinePairing(targetDeviceId);
+        this.onLog(`[Nearby] Sent zero-internet local pairing request to [${targetDeviceId}]...`);
+      } else {
+        alert('Offline local P2P bridge is only available inside the ShareBoxZen Android app.');
+      }
       return;
     }
+
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      alert('Cloud signaling is offline. Turn on Wi-Fi / Mobile Hotspot between both phones to pair offline without internet!');
+      return;
+    }
+    this.activePeerIsOffline = false;
     this.ws.send(JSON.stringify({
       type: 'request-pairing',
       targetId: targetDeviceId
@@ -548,8 +586,15 @@ class ZenNearby {
     this.onFileReceived(fileName, msg.meta.size, msg.sha256 || 'verified');
   }
 
-  // Supports both single File and File[] queue
+  // Supports both single File and File[] queue (or native streaming for offline Android peers)
   sendP2PFile(fileOrList) {
+    if (this.isOfflinePeer(this.activePeerId) || this.activePeerIsOffline) {
+      if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.sendFileToOfflinePeer === 'function') {
+        window.ShareBoxAndroid.sendFileToOfflinePeer(this.activePeerId);
+        return;
+      }
+    }
+
     const files = Array.isArray(fileOrList) ? fileOrList : [fileOrList];
     if (files.length === 0) return;
 
@@ -561,6 +606,15 @@ class ZenNearby {
 
   proposeNextFile() {
     if (this.pendingFiles.length === 0) return;
+
+    if (this.isOfflinePeer(this.activePeerId) || this.activePeerIsOffline) {
+      this.pendingFiles = [];
+      if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.sendFileToOfflinePeer === 'function') {
+        window.ShareBoxAndroid.sendFileToOfflinePeer(this.activePeerId);
+      }
+      return;
+    }
+
     const file = this.pendingFiles[0];
     const openChannels = this.getOpenDataChannels();
 
@@ -759,6 +813,116 @@ class ZenNearby {
 
     if (this.pendingFiles.length > 0) {
       setTimeout(() => this.proposeNextFile(), 150);
+    }
+  }
+
+  registerNativeOfflineHooks() {
+    if (!window.ShareBoxAndroid) return;
+
+    if (typeof window.ShareBoxAndroid.setOfflineDeviceName === 'function' && this.deviceName) {
+      try { window.ShareBoxAndroid.setOfflineDeviceName(this.deviceName); } catch (e) {}
+    }
+
+    window.onNativeNearbyPeersUpdate = (peers) => {
+      this.offlinePeers = Array.isArray(peers) ? peers : [];
+      this.mergeAndEmitDevices();
+    };
+
+    window.onNativeNearbyPairRequest = (req) => {
+      if (!req || !req.id) return;
+      const peerObj = {
+        id: req.id,
+        name: req.name || 'Nearby Android',
+        deviceType: req.deviceType || 'android'
+      };
+      const respond = (accepted) => {
+        if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.acceptOfflinePairing === 'function') {
+          window.ShareBoxAndroid.acceptOfflinePairing(req.id, Boolean(accepted));
+        }
+      };
+      if (this.onPairingRequested) {
+        this.onPairingRequested(peerObj, respond);
+      } else {
+        respond(confirm(`Accept zero-internet pairing request from ${peerObj.name}?`));
+      }
+    };
+
+    window.onNativeNearbyPaired = (info) => {
+      if (!info || !info.accepted) {
+        this.onLog('[Nearby] Offline pairing request declined by peer.');
+        return;
+      }
+      this.activePeerId = info.id;
+      this.activePeerName = info.name || 'Nearby Android';
+      this.activePeerIsOffline = true;
+      this.onLog(`[Nearby] Paired OFFLINE (zero internet) with "${this.activePeerName}"!`);
+      this.onPaired(this.activePeerName, this.activePeerId);
+    };
+
+    window.onNativeNearbyFileOffer = (offer) => {
+      if (!offer || !offer.offerId) return;
+      const meta = { name: offer.name || 'file', size: offer.size || 0 };
+      const fromName = offer.fromName || 'Nearby Android';
+      const respondOffer = (accepted) => {
+        if (window.ShareBoxAndroid && typeof window.ShareBoxAndroid.respondOfflineFileOffer === 'function') {
+          window.ShareBoxAndroid.respondOfflineFileOffer(offer.offerId, Boolean(accepted));
+        }
+      };
+      if (this.onIncomingFileOffer) {
+        this.onIncomingFileOffer(fromName, meta, respondOffer);
+      } else {
+        respondOffer(confirm(`Incoming offline file "${meta.name}" from ${fromName}. Accept?`));
+      }
+    };
+
+    window.onNativeNearbyProgress = (stats) => {
+      if (!stats) return;
+      this.onTransferProgress(stats);
+    };
+
+    window.onNativeNearbyComplete = (info) => {
+      if (!info) return;
+      this.onFileReceived(info.fileName || 'file', info.size || 0, 'offline-lan-stream');
+    };
+
+    this.scanOfflinePeers();
+  }
+
+  mergeAndEmitDevices() {
+    const merged = [];
+    const seen = new Set();
+    for (const p of this.offlinePeers || []) {
+      if (p && p.id && !seen.has(p.id)) {
+        seen.add(p.id);
+        merged.push(Object.assign({ offline: true }, p));
+      }
+    }
+    for (const d of this.cloudDevices || []) {
+      if (d && d.id && !seen.has(d.id)) {
+        seen.add(d.id);
+        merged.push(d);
+      }
+    }
+    this.nearbyDevices = merged;
+    this.onDevicesUpdated(this.nearbyDevices);
+  }
+
+  scanOfflinePeers() {
+    if (!window.ShareBoxAndroid) return;
+    try {
+      if (typeof window.ShareBoxAndroid.refreshOfflineScan === 'function') {
+        window.ShareBoxAndroid.refreshOfflineScan();
+      }
+      if (typeof window.ShareBoxAndroid.getOfflineNearbyPeers === 'function') {
+        const raw = window.ShareBoxAndroid.getOfflineNearbyPeers();
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (Array.isArray(parsed)) {
+          this.offlinePeers = parsed;
+          this.mergeAndEmitDevices();
+        }
+      }
+    } catch (e) {
+      console.warn('[Nearby] Offline scan error:', e);
     }
   }
 
