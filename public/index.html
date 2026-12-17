@@ -265,7 +265,7 @@
   <script>
     function showAuthView(viewName) {
       try {
-        var views = ['register', 'verify', 'login', 'forgot'];
+        var views = ['register', 'verify', 'login', 'forgot', 'zenid'];
         for (var i = 0; i < views.length; i++) {
           var v = views[i];
           var el = document.getElementById('auth-view-' + v);
@@ -2870,6 +2870,18 @@ select:focus {
             <input type="tel" id="reg-phone" placeholder="e.g. 9876543210" required autocomplete="tel-national">
           </div>
           <div id="reg-phone-hint" class="field-hint"></div>
+          <div id="reg-existing-zenid-box" style="display: none; margin-top: 0.65rem; padding: 0.85rem; border-radius: 10px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35);">
+            <div style="font-size: 0.82rem; font-weight: 600; color: var(--accent-primary); margin-bottom: 0.45rem;">
+              Account already exists for this phone number! Enter your ZenID to confirm &amp; enter directly:
+            </div>
+            <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+              <input type="text" id="reg-zenid-confirm-input" placeholder="e.g. ZEN-1234-ABCD" autocomplete="off" style="flex: 1 1 160px; text-transform: uppercase;">
+              <button type="button" id="btn-reg-zenid-confirm" class="btn btn-sm" onclick="handleRegZenIdConfirm()" style="white-space: nowrap;">
+                Confirm ZenID &amp; Enter
+              </button>
+            </div>
+            <div id="reg-zenid-confirm-error" style="display: none; color: #ef4444; font-size: 0.78rem; font-weight: 500; margin-top: 0.45rem;"></div>
+          </div>
         </div>
 
         <div class="form-group" style="margin-bottom: 0.5rem;">
@@ -2924,7 +2936,13 @@ select:focus {
         </button>
       </form>
 
-      <div style="margin-top: 0.75rem;">
+      <div id="reg-zenid-quick-section" style="margin-top: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem;">
+        <button type="button" id="btn-quick-continue-register" class="btn" onclick="handleSavedZenIdContinue()" style="display: none; width: 100%; justify-content: center; padding: 0.65rem; font-size: 0.85rem;">
+          &#9989; Continue with saved ZenID (<span class="saved-zenid-label"></span>)
+        </button>
+        <button type="button" id="btn-goto-zenid-from-register" class="btn btn-secondary" onclick="showZenIdConfirmView()" style="width: 100%; justify-content: center; padding: 0.65rem; font-size: 0.85rem;">
+          &#128273; I already have a ZenID (Instant Access)
+        </button>
         <button type="button" id="btn-offline-nearby-register" class="btn btn-secondary" onclick="enterOfflineNearbyMode()" style="width: 100%; justify-content: center; padding: 0.65rem; font-size: 0.85rem;">
           &#9889; Use Nearby Share Without Internet
         </button>
@@ -3015,7 +3033,7 @@ select:focus {
         <div class="form-group" style="margin-bottom: 0.65rem;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem;">
             <label for="login-password" style="margin-bottom: 0;">Password</label>
-            <a id="link-goto-forgot" href="javascript:void(0)" onclick="var s1 = document.getElementById('forgot-step-1'); var s2 = document.getElementById('forgot-step-2'); if(s1) s1.style.display='block'; if(s2) s2.style.display='none'; showAuthView('forgot');" style="font-size: 0.78rem; color: var(--accent-primary); text-decoration: none;">Forgot password?</a>
+            <a id="link-goto-forgot" href="javascript:void(0)" onclick="if (window.resetForgotPasswordView) { window.resetForgotPasswordView(); } else { var s1 = document.getElementById('forgot-step-1'); var s2 = document.getElementById('forgot-step-2'); if(s1) s1.style.display='block'; if(s2) s2.style.display='none'; } showAuthView('forgot');" style="font-size: 0.78rem; color: var(--accent-primary); text-decoration: none;">Forgot password?</a>
           </div>
           <div class="password-input-wrapper">
             <input type="password" id="login-password" placeholder="Enter your password" required autocomplete="current-password">
@@ -3040,7 +3058,13 @@ select:focus {
         </button>
       </form>
 
-      <div style="margin-top: 0.75rem;">
+      <div id="login-zenid-quick-section" style="margin-top: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem;">
+        <button type="button" id="btn-quick-continue-login" class="btn" onclick="handleSavedZenIdContinue()" style="display: none; width: 100%; justify-content: center; padding: 0.65rem; font-size: 0.85rem;">
+          &#9989; Continue with saved ZenID (<span class="saved-zenid-label"></span>)
+        </button>
+        <button type="button" id="btn-goto-zenid-from-login" class="btn btn-secondary" onclick="showZenIdConfirmView()" style="width: 100%; justify-content: center; padding: 0.65rem; font-size: 0.85rem;">
+          &#128273; I already have a ZenID (Instant Access)
+        </button>
         <button type="button" id="btn-offline-nearby-login" class="btn btn-secondary" onclick="enterOfflineNearbyMode()" style="width: 100%; justify-content: center; padding: 0.65rem; font-size: 0.85rem;">
           &#9889; Use Nearby Share Without Internet
         </button>
@@ -3061,63 +3085,146 @@ select:focus {
           </svg>
         </div>
         <h2>Password Recovery</h2>
-        <p>Reset your password and regain access to your ShareBoxZen account.</p>
+        <p>Verify your registered mobile number via SMS OTP to reset your password.</p>
       </div>
 
-      <!-- Step 1: Enter email -->
+      <!-- Step 1: Enter registered mobile number -->
       <div id="forgot-step-1">
-        <form onsubmit="event.preventDefault(); handleForgotRequest();">
-          <div class="form-group" style="margin-bottom: 1.25rem;">
-            <label for="forgot-email">Registered Gmail / Email</label>
-            <input type="email" id="forgot-email" placeholder="e.g. alex@gmail.com" required>
+        <form id="form-forgot-request" onsubmit="event.preventDefault(); handleForgotRequest(false);">
+          <div class="form-group" style="margin-bottom: 1rem;">
+            <label for="forgot-phone">Registered Mobile Number</label>
+            <div class="phone-input-group">
+              <select id="forgot-phone-code" class="phone-country-select">
+                <option value="+1">🇺🇸 +1 (US/CA)</option>
+                <option value="+91" selected>🇮🇳 +91 (IN)</option>
+                <option value="+44">🇬🇧 +44 (UK)</option>
+                <option value="+61">🇦🇺 +61 (AU)</option>
+                <option value="+49">🇩🇪 +49 (DE)</option>
+                <option value="+33">🇫🇷 +33 (FR)</option>
+                <option value="+81">🇯🇵 +81 (JP)</option>
+                <option value="+86">🇨🇳 +86 (CN)</option>
+                <option value="+971">🇦🇪 +971 (AE)</option>
+                <option value="+65">🇸🇬 +65 (SG)</option>
+              </select>
+              <input type="tel" id="forgot-phone" placeholder="e.g. 9876543210" required autocomplete="tel-national">
+            </div>
+            <div class="field-hint" style="color: var(--text-muted);">A 6-digit OTP will be sent via SMS to your registered number.</div>
           </div>
+
+          <div id="forgot-request-error" style="display: none; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #ef4444; border-radius: 8px; padding: 0.65rem 0.85rem; font-size: 0.82rem; font-weight: 500; margin-bottom: 0.85rem; text-align: center; line-height: 1.4;"></div>
+
           <button type="submit" id="btn-submit-forgot-request" class="btn" style="width: 100%; justify-content: center; padding: 0.75rem;">
-            Send Recovery Code
+            Generate OTP
           </button>
         </form>
       </div>
 
-      <!-- Step 2: Enter code & new password -->
+      <!-- Step 2: Enter SMS OTP & new password -->
       <div id="forgot-step-2" style="display: none;">
-        <div style="background-color: var(--bg-chip); border: 1px solid var(--border-color); border-radius: 10px; padding: 0.85rem; margin-bottom: 1.25rem; font-size: 0.8rem; color: var(--text-secondary); text-align: center;">
-          In development / local mode, your recovery code is: <br>
-          <span id="forgot-code-dev-hint" style="font-size: 1.25rem; font-family: monospace; font-weight: 700; color: var(--accent-primary); letter-spacing: 2px;"></span>
+        <div style="background-color: var(--bg-chip); border: 1px solid var(--border-color); border-radius: 10px; padding: 0.85rem; margin-bottom: 1.15rem; font-size: 0.84rem; color: var(--text-secondary); text-align: center; line-height: 1.45;">
+          Enter the 6-digit SMS OTP sent to <strong id="forgot-masked-mobile" style="color: var(--accent-primary);"></strong>
         </div>
 
-        <form onsubmit="event.preventDefault(); handleForgotResetSubmit();">
+        <form id="form-forgot-reset" onsubmit="event.preventDefault(); handleForgotResetSubmit();">
           <div class="form-group" style="margin-bottom: 0.85rem;">
-            <label for="forgot-code-input">6-Digit Recovery Code</label>
-            <input type="text" id="forgot-code-input" class="verification-code-input" maxlength="6" placeholder="000000" required>
+            <label for="forgot-code-input">6-Digit SMS OTP</label>
+            <input type="text" id="forgot-code-input" class="verification-code-input" inputmode="numeric" maxlength="6" placeholder="000000" required autocomplete="one-time-code">
           </div>
 
           <div class="form-group" style="margin-bottom: 0.85rem;">
             <label for="forgot-new-password">New Password</label>
             <div class="password-input-wrapper">
-              <input type="password" id="forgot-new-password" placeholder="Min. 8 chars with uppercase, number & symbol" required>
+              <input type="password" id="forgot-new-password" placeholder="At least 6 characters" required autocomplete="new-password">
               <button type="button" class="toggle-password-btn" data-target="forgot-new-password" title="Show/Hide Password">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
               </button>
             </div>
           </div>
 
-          <div class="form-group" style="margin-bottom: 1.25rem;">
+          <div class="form-group" style="margin-bottom: 1rem;">
             <label for="forgot-confirm-password">Confirm New Password</label>
             <div class="password-input-wrapper">
-              <input type="password" id="forgot-confirm-password" placeholder="Confirm new password" required>
+              <input type="password" id="forgot-confirm-password" placeholder="Confirm new password" required autocomplete="new-password">
               <button type="button" class="toggle-password-btn" data-target="forgot-confirm-password" title="Show/Hide Password">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
               </button>
             </div>
           </div>
 
+          <div id="forgot-reset-error" style="display: none; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #ef4444; border-radius: 8px; padding: 0.65rem 0.85rem; font-size: 0.82rem; font-weight: 500; margin-bottom: 0.85rem; text-align: center; line-height: 1.4;"></div>
+
           <button type="submit" id="btn-submit-forgot-reset" class="btn" style="width: 100%; justify-content: center; padding: 0.75rem;">
             Save New Password &amp; Log In
           </button>
+
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.85rem; font-size: 0.8rem;">
+            <a id="link-forgot-change-mobile" href="javascript:void(0)" onclick="if (window.resetForgotPasswordView) window.resetForgotPasswordView();" style="color: var(--text-secondary); text-decoration: none;">&larr; Change Mobile Number</a>
+            <button type="button" id="btn-forgot-resend" onclick="handleForgotRequest(true)" style="background: none; border: none; padding: 0; color: var(--accent-primary); font-size: 0.8rem; font-weight: 600; cursor: pointer;">Resend OTP</button>
+          </div>
         </form>
       </div>
 
       <div class="auth-card-footer">
         <a id="link-forgot-back-login" href="javascript:void(0)" onclick="showAuthView('login')">&larr; Back to Sign In</a>
+      </div>
+    </div>
+
+    <!-- 5. INSTANT ZENID CONFIRMATION (EXISTING ACCOUNT DIRECT ENTRY) -->
+    <div id="auth-view-zenid" class="auth-card" style="display: none;">
+      <div class="auth-brand">
+        <div class="logo-icon-svg">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
+          </svg>
+        </div>
+        <h2>Confirm Existing ZenID</h2>
+        <p>Already registered? Enter your mobile number and ZenID to access your account immediately.</p>
+      </div>
+
+      <div id="zenid-saved-continue-box" style="display: none; margin-bottom: 1rem; padding: 0.85rem; border-radius: 10px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35); text-align: center;">
+        <div style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.5rem;">
+          Saved ZenID found on this device: <strong id="zenid-saved-label" style="color: var(--accent-primary);"></strong>
+        </div>
+        <button type="button" id="btn-quick-continue-zenid" class="btn btn-sm" onclick="handleSavedZenIdContinue()" style="width: 100%; justify-content: center;">
+          Continue Directly as <span class="saved-zenid-label"></span>
+        </button>
+      </div>
+
+      <form id="form-zenid-confirm" onsubmit="event.preventDefault(); handleZenIdViewConfirm();">
+        <div class="form-group" style="margin-bottom: 0.85rem;">
+          <label for="zenid-phone">Registered Mobile Number</label>
+          <div class="phone-input-group">
+            <select id="zenid-phone-code" class="phone-country-select">
+              <option value="+1">🇺🇸 +1 (US/CA)</option>
+              <option value="+91" selected>🇮🇳 +91 (IN)</option>
+              <option value="+44">🇬🇧 +44 (UK)</option>
+              <option value="+61">🇦🇺 +61 (AU)</option>
+              <option value="+49">🇩🇪 +49 (DE)</option>
+              <option value="+33">🇫🇷 +33 (FR)</option>
+              <option value="+81">🇯🇵 +81 (JP)</option>
+              <option value="+86">🇨🇳 +86 (CN)</option>
+              <option value="+971">🇦🇪 +971 (AE)</option>
+              <option value="+65">🇸🇬 +65 (SG)</option>
+            </select>
+            <input type="tel" id="zenid-phone" placeholder="e.g. 9876543210" required autocomplete="tel-national">
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 1rem;">
+          <label for="zenid-code-input">Your ZenID</label>
+          <input type="text" id="zenid-code-input" placeholder="e.g. ZEN-1234-ABCD" required autocomplete="off" style="text-transform: uppercase;">
+        </div>
+
+        <div id="zenid-confirm-error" style="display: none; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #ef4444; border-radius: 8px; padding: 0.65rem 0.85rem; font-size: 0.82rem; font-weight: 500; margin-bottom: 0.85rem; text-align: center; line-height: 1.4;"></div>
+
+        <button type="submit" id="btn-submit-zenid-confirm" class="btn" style="width: 100%; justify-content: center; padding: 0.75rem;">
+          Confirm ZenID &amp; Enter
+        </button>
+      </form>
+
+      <div class="auth-card-footer" style="display: flex; justify-content: space-between; align-items: center;">
+        <a id="link-zenid-back-login" href="javascript:void(0)" onclick="showAuthView('login')">&larr; Sign In with Password</a>
+        <a id="link-zenid-back-register" href="javascript:void(0)" onclick="showAuthView('register')">Create New Account</a>
       </div>
     </div>
 

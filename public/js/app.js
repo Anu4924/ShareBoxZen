@@ -54,6 +54,8 @@ let authToken = null;
 let pendingVerificationEmail = null;
 let pendingVerificationMobile = null;
 let activeForgotResetToken = null;
+let forgotResendTimer = null;
+let forgotResendCooldown = 0;
 let currentSendMode = 'nearby'; // 'nearby' or 'remote'
 let activePairingCallback = null;
 let activeFileOfferCallback = null;
@@ -175,7 +177,8 @@ function showAuthView(viewName) {
     register: document.getElementById('auth-view-register'),
     verify: document.getElementById('auth-view-verify'),
     login: document.getElementById('auth-view-login'),
-    forgot: document.getElementById('auth-view-forgot')
+    forgot: document.getElementById('auth-view-forgot'),
+    zenid: document.getElementById('auth-view-zenid')
   };
 
   Object.values(views).forEach(v => {
@@ -185,6 +188,8 @@ function showAuthView(viewName) {
   if (views[viewName]) {
     views[viewName].style.display = 'block';
   }
+
+  refreshSavedZenIdUI();
 
   const btnCreateTab = document.getElementById('btn-switch-to-create-tab');
   const btnLoginTab = document.getElementById('btn-switch-to-login-tab');
@@ -241,7 +246,74 @@ function clearStoredAuthToken() {
   sessionStorage.removeItem('shareboxzen_auth_token_session');
 }
 
-function setAuthenticatedUser(user, token, rememberMe = true) {
+function saveDeviceTrustContext(user, deviceTrustToken) {
+  try {
+    if (user && user.zenId) {
+      localStorage.setItem('shareboxzen_saved_zenid', user.zenId);
+    }
+    if (user && user.mobileNumber) {
+      localStorage.setItem('shareboxzen_saved_mobile', user.mobileNumber);
+    }
+    if (deviceTrustToken) {
+      localStorage.setItem('shareboxzen_device_trust', deviceTrustToken);
+    }
+    localStorage.removeItem('shareboxzen_explicit_logout');
+  } catch (e) {}
+}
+
+function refreshSavedZenIdUI() {
+  const savedZenId = localStorage.getItem('shareboxzen_saved_zenid') || '';
+  document.querySelectorAll('.saved-zenid-label').forEach(el => {
+    el.textContent = savedZenId;
+  });
+
+  const savedLabel = document.getElementById('zenid-saved-label');
+  if (savedLabel) savedLabel.textContent = savedZenId;
+
+  const regQuickBtn = document.getElementById('btn-quick-continue-register');
+  if (regQuickBtn) regQuickBtn.style.display = savedZenId ? 'flex' : 'none';
+
+  const loginQuickBtn = document.getElementById('btn-quick-continue-login');
+  if (loginQuickBtn) loginQuickBtn.style.display = savedZenId ? 'flex' : 'none';
+
+  const zenIdSavedBox = document.getElementById('zenid-saved-continue-box');
+  if (zenIdSavedBox) zenIdSavedBox.style.display = savedZenId ? 'block' : 'none';
+}
+
+function splitSavedMobile(fullMobile) {
+  const val = (fullMobile || '').trim();
+  const knownCodes = ['+971', '+91', '+86', '+81', '+65', '+61', '+49', '+44', '+33', '+1'];
+  for (const code of knownCodes) {
+    if (val.startsWith(code)) {
+      return { countryCode: code, rawPhone: val.slice(code.length) };
+    }
+  }
+  return { countryCode: '+91', rawPhone: val.replace(/^\+/, '') };
+}
+
+function showZenIdConfirmView() {
+  const errEl = document.getElementById('zenid-confirm-error');
+  if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+
+  const savedZenId = localStorage.getItem('shareboxzen_saved_zenid') || '';
+  const savedMobile = localStorage.getItem('shareboxzen_saved_mobile') || '';
+  const codeSelect = document.getElementById('zenid-phone-code');
+  const phoneInput = document.getElementById('zenid-phone');
+  const zenIdInput = document.getElementById('zenid-code-input');
+
+  if (savedMobile && phoneInput && !phoneInput.value.trim()) {
+    const parsed = splitSavedMobile(savedMobile);
+    if (codeSelect) codeSelect.value = parsed.countryCode;
+    phoneInput.value = parsed.rawPhone;
+  }
+  if (savedZenId && zenIdInput && !zenIdInput.value.trim()) {
+    zenIdInput.value = savedZenId;
+  }
+
+  showAuthView('zenid');
+}
+
+function setAuthenticatedUser(user, token, rememberMe = true, deviceTrustToken = null) {
   currentUser = user;
   authToken = token;
 
@@ -260,6 +332,7 @@ function setAuthenticatedUser(user, token, rememberMe = true) {
   }
 
   storeAuthToken(token, rememberMe);
+  saveDeviceTrustContext(user, deviceTrustToken);
   localStorage.setItem('shareboxzen_has_account', 'true');
   try {
     if (user) localStorage.setItem('shareboxzen_cached_user', JSON.stringify(user));
@@ -381,6 +454,44 @@ async function initAuthSystem() {
     }
   }
 
+  if (!isOfflineNow) {
+    const savedZenId = localStorage.getItem('shareboxzen_saved_zenid');
+    const savedMobile = localStorage.getItem('shareboxzen_saved_mobile') || '';
+    const savedTrustToken = localStorage.getItem('shareboxzen_device_trust');
+    const explicitLogout = localStorage.getItem('shareboxzen_explicit_logout') === 'true';
+
+    if (!explicitLogout && savedZenId && savedTrustToken) {
+      try {
+        const confirmRes = await fetch('/api/auth/confirm-zenid', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            zenId: savedZenId,
+            mobileNumber: savedMobile,
+            deviceTrustToken: savedTrustToken
+          })
+        });
+        if (confirmRes.ok) {
+          const confirmData = await confirmRes.json();
+          if (confirmData.token && confirmData.user) {
+            setAuthenticatedUser(
+              confirmData.user,
+              confirmData.token,
+              true,
+              confirmData.deviceTrustToken || savedTrustToken
+            );
+            showToast(`Existing account confirmed (${confirmData.user.zenId}) — Welcome back!`, 'success');
+            return;
+          }
+        } else if (confirmRes.status === 401 || confirmRes.status === 404) {
+          localStorage.removeItem('shareboxzen_device_trust');
+        }
+      } catch (err) {
+        console.warn('[Auth] ZenID auto-confirm failed:', err);
+      }
+    }
+  }
+
   if (isOfflineNow && window.ShareBoxAndroid) {
     window.enterOfflineNearbyMode('No internet detected — launched Offline Nearby Share automatically!');
     return;
@@ -396,6 +507,7 @@ async function initAuthSystem() {
     overlay.style.setProperty('display', 'flex', 'important');
   }
 
+  refreshSavedZenIdUI();
   const hasAccount = localStorage.getItem('shareboxzen_has_account') === 'true';
   if (hasAccount) {
     showAuthView('login');
@@ -420,8 +532,7 @@ function setupAuthEventListeners() {
   bindClick('link-forgot-back-login', () => showAuthView('login'));
   bindClick('link-verify-back', () => showAuthView('register'));
   bindClick('link-goto-forgot', () => {
-    document.getElementById('forgot-step-1').style.display = 'block';
-    document.getElementById('forgot-step-2').style.display = 'none';
+    resetForgotPasswordView();
     showAuthView('forgot');
   });
 
@@ -519,12 +630,20 @@ function setupAuthEventListeners() {
   const regPhone = document.getElementById('reg-phone');
   const regPhoneCode = document.getElementById('reg-phone-code');
   const regPhoneHint = document.getElementById('reg-phone-hint');
+  function showRegExistingZenIdPrompt(show) {
+    const box = document.getElementById('reg-existing-zenid-box');
+    const errEl = document.getElementById('reg-zenid-confirm-error');
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+    if (box) box.style.display = show ? 'block' : 'none';
+  }
+
   const checkMobileUniqueness = debounce(async () => {
     if (!regPhone || !regPhoneHint) return;
     const rawDigits = regPhone.value.trim().replace(/\D/g, '');
     if (rawDigits.length < 7) {
       regPhoneHint.textContent = '';
       regPhoneHint.className = 'field-hint';
+      showRegExistingZenIdPrompt(false);
       return;
     }
     const fullMobile = (regPhoneCode ? regPhoneCode.value : '+1') + rawDigits;
@@ -537,12 +656,14 @@ function setupAuthEventListeners() {
           Mobile number is available
         </span>`;
         regPhoneHint.className = 'field-hint success';
+        showRegExistingZenIdPrompt(false);
       } else {
         regPhoneHint.innerHTML = `<span style="display:inline-flex; align-items:center; gap:3px;">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          ${data.error || 'This mobile number is already registered. Please log in to your existing account.'}
+          ${data.message || data.error || 'This mobile number is already registered. Confirm your ZenID below to enter directly.'}
         </span>`;
         regPhoneHint.className = 'field-hint error';
+        showRegExistingZenIdPrompt(Boolean(data.accountExists));
       }
     } catch (e) {}
   }, 250);
@@ -867,12 +988,18 @@ async function handleRegisterSubmit() {
       const errMsg = data.error || 'Registration failed.';
       showToast(errMsg, 'error');
       if (regErrEl) { regErrEl.textContent = errMsg; regErrEl.style.display = 'block'; }
+      if (res.status === 409 && errMsg.toLowerCase().includes('mobile')) {
+        const box = document.getElementById('reg-existing-zenid-box');
+        if (box) box.style.display = 'block';
+        const zenInput = document.getElementById('reg-zenid-confirm-input');
+        if (zenInput) zenInput.focus();
+      }
       return;
     }
 
     // Direct Instant Activation & Login
     if (data.token && data.user) {
-      setAuthenticatedUser(data.user, data.token, true);
+      setAuthenticatedUser(data.user, data.token, true, data.deviceTrustToken);
       const overlay = document.getElementById('auth-overlay');
       if (overlay) {
         overlay.classList.add('hidden');
@@ -947,7 +1074,7 @@ async function handleVerifySubmit() {
       return;
     }
 
-    setAuthenticatedUser(data.user, data.token, rememberMe);
+    setAuthenticatedUser(data.user, data.token, rememberMe, data.deviceTrustToken);
     const overlay = document.getElementById('auth-overlay');
     if (overlay) {
       overlay.classList.add('hidden');
@@ -1010,7 +1137,7 @@ async function handleLoginSubmit() {
       return;
     }
 
-    setAuthenticatedUser(data.user, data.token, rememberMe);
+    setAuthenticatedUser(data.user, data.token, rememberMe, data.deviceTrustToken);
     const overlay = document.getElementById('auth-overlay');
     if (overlay) {
       overlay.classList.add('hidden');
@@ -1028,11 +1155,126 @@ async function handleLoginSubmit() {
     }
   }
 }
+async function submitConfirmZenId({ zenId, countryCode, mobileNumber, deviceTrustToken, errorEl, submitBtn }) {
+  if (errorEl) { errorEl.style.display = 'none'; errorEl.textContent = ''; }
+
+  const showZenError = (msg) => {
+    showToast(msg, 'error');
+    if (errorEl) {
+      errorEl.textContent = msg;
+      errorEl.style.display = 'block';
+    }
+  };
+
+  const cleanZenId = (zenId || '').trim().toUpperCase();
+  if (!cleanZenId) {
+    showZenError('Please enter your ZenID (e.g. ZEN-1234-ABCD).');
+    return false;
+  }
+
+  if (!deviceTrustToken && (!mobileNumber || mobileNumber.replace(/\D/g, '').length < 7)) {
+    showZenError('Please enter your registered mobile number.');
+    return false;
+  }
+
+  const originalText = submitBtn ? submitBtn.innerHTML : 'Confirm ZenID & Enter';
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Confirming...';
+  }
+
+  try {
+    const res = await fetch('/api/auth/confirm-zenid', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        zenId: cleanZenId,
+        countryCode: countryCode || '+91',
+        mobileNumber: mobileNumber || '',
+        deviceTrustToken: deviceTrustToken || undefined
+      })
+    });
+    const data = await res.json();
+
+    if (!res.ok || !data.token || !data.user) {
+      if ((res.status === 401 || res.status === 404) && deviceTrustToken) {
+        localStorage.removeItem('shareboxzen_device_trust');
+      }
+      showZenError(data.error || 'Could not confirm ZenID with that mobile number.');
+      return false;
+    }
+
+    const regZenBox = document.getElementById('reg-existing-zenid-box');
+    if (regZenBox) regZenBox.style.display = 'none';
+
+    setAuthenticatedUser(data.user, data.token, true, data.deviceTrustToken || deviceTrustToken);
+    showToast(data.message || `Existing account confirmed (${data.user.zenId}) — Welcome back!`, 'success');
+    return true;
+  } catch (err) {
+    showZenError('Network error while confirming ZenID.');
+    return false;
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = originalText;
+    }
+  }
+}
+
+async function handleRegZenIdConfirm() {
+  const countryCode = document.getElementById('reg-phone-code')?.value || '+91';
+  const rawPhone = document.getElementById('reg-phone')?.value.trim() || '';
+  const zenId = document.getElementById('reg-zenid-confirm-input')?.value.trim() || '';
+  const errorEl = document.getElementById('reg-zenid-confirm-error');
+  const submitBtn = document.getElementById('btn-reg-zenid-confirm');
+
+  return submitConfirmZenId({ zenId, countryCode, mobileNumber: rawPhone, errorEl, submitBtn });
+}
+
+async function handleZenIdViewConfirm() {
+  const countryCode = document.getElementById('zenid-phone-code')?.value || '+91';
+  const rawPhone = document.getElementById('zenid-phone')?.value.trim() || '';
+  const zenId = document.getElementById('zenid-code-input')?.value.trim() || '';
+  const errorEl = document.getElementById('zenid-confirm-error');
+  const submitBtn = document.getElementById('btn-submit-zenid-confirm');
+
+  return submitConfirmZenId({ zenId, countryCode, mobileNumber: rawPhone, errorEl, submitBtn });
+}
+
+async function handleSavedZenIdContinue() {
+  const savedZenId = localStorage.getItem('shareboxzen_saved_zenid') || '';
+  const savedMobile = localStorage.getItem('shareboxzen_saved_mobile') || '';
+  const savedTrustToken = localStorage.getItem('shareboxzen_device_trust') || '';
+
+  if (!savedZenId) {
+    showZenIdConfirmView();
+    return;
+  }
+
+  if (savedTrustToken) {
+    const ok = await submitConfirmZenId({
+      zenId: savedZenId,
+      mobileNumber: savedMobile,
+      deviceTrustToken: savedTrustToken,
+      errorEl: document.getElementById('zenid-confirm-error') || document.getElementById('login-form-error'),
+      submitBtn: document.getElementById('btn-quick-continue-zenid')
+    });
+    if (ok) return;
+  }
+
+  showZenIdConfirmView();
+}
+
 window.handleLoginSubmit = handleLoginSubmit;
 window.handleRegisterSubmit = handleRegisterSubmit;
 window.handleVerifySubmit = handleVerifySubmit;
 window.handleForgotRequest = handleForgotRequest;
 window.handleForgotResetSubmit = handleForgotResetSubmit;
+window.resetForgotPasswordView = resetForgotPasswordView;
+window.handleRegZenIdConfirm = handleRegZenIdConfirm;
+window.handleZenIdViewConfirm = handleZenIdViewConfirm;
+window.handleSavedZenIdContinue = handleSavedZenIdContinue;
+window.showZenIdConfirmView = showZenIdConfirmView;
 
 // -----------------------------------------------------------------
 // FEATURE 1: Proper Logout with Confirmation & Session Invalidation
@@ -1059,11 +1301,9 @@ async function handleLogout() {
     } catch (e) {}
   }
 
-  // 3. Clear auth tokens from application storage
-  localStorage.removeItem('shareboxzen_auth_token');
-  sessionStorage.removeItem('shareboxzen_auth_token_session');
-  currentUser = null;
-  authToken = null;
+  // 3. Clear auth session tokens from application storage (preserve saved ZenID & device trust for instant re-entry)
+  clearStoredAuthToken();
+  localStorage.setItem('shareboxzen_explicit_logout', 'true');
 
   // 4. Hide main application dashboard and clear protected data
   const mainContent = document.getElementById('main-app-content');
@@ -1132,47 +1372,203 @@ async function handleChangePasswordSubmit() {
   }
 }
 
-async function handleForgotRequest() {
-  const email = document.getElementById('forgot-email').value.trim();
-  if (!email) {
-    showToast('Please enter your registered email address.', 'error');
+function clearForgotResendCooldown() {
+  if (forgotResendTimer) {
+    clearInterval(forgotResendTimer);
+    forgotResendTimer = null;
+  }
+  forgotResendCooldown = 0;
+  const resendBtn = document.getElementById('btn-forgot-resend');
+  if (resendBtn) {
+    resendBtn.disabled = false;
+    resendBtn.style.opacity = '1';
+    resendBtn.style.cursor = 'pointer';
+    resendBtn.textContent = 'Resend OTP';
+  }
+}
+
+function startForgotResendCooldown(seconds = 30) {
+  clearForgotResendCooldown();
+  const resendBtn = document.getElementById('btn-forgot-resend');
+  if (!resendBtn) return;
+
+  forgotResendCooldown = seconds;
+  const renderCooldown = () => {
+    if (forgotResendCooldown <= 0) {
+      clearForgotResendCooldown();
+      return;
+    }
+    resendBtn.disabled = true;
+    resendBtn.style.opacity = '0.55';
+    resendBtn.style.cursor = 'not-allowed';
+    resendBtn.textContent = `Resend OTP (${forgotResendCooldown}s)`;
+  };
+
+  renderCooldown();
+  forgotResendTimer = setInterval(() => {
+    forgotResendCooldown -= 1;
+    renderCooldown();
+  }, 1000);
+}
+
+function resetForgotPasswordView() {
+  activeForgotResetToken = null;
+  clearForgotResendCooldown();
+
+  const step1 = document.getElementById('forgot-step-1');
+  const step2 = document.getElementById('forgot-step-2');
+  if (step1) step1.style.display = 'block';
+  if (step2) step2.style.display = 'none';
+
+  const reqErr = document.getElementById('forgot-request-error');
+  if (reqErr) { reqErr.style.display = 'none'; reqErr.textContent = ''; }
+  const resetErr = document.getElementById('forgot-reset-error');
+  if (resetErr) { resetErr.style.display = 'none'; resetErr.textContent = ''; }
+
+  const codeInput = document.getElementById('forgot-code-input');
+  if (codeInput) codeInput.value = '';
+  const newPassInput = document.getElementById('forgot-new-password');
+  if (newPassInput) newPassInput.value = '';
+  const confirmPassInput = document.getElementById('forgot-confirm-password');
+  if (confirmPassInput) confirmPassInput.value = '';
+  const maskedEl = document.getElementById('forgot-masked-mobile');
+  if (maskedEl) maskedEl.textContent = '';
+}
+
+async function handleForgotRequest(isResend = false) {
+  const reqErrEl = document.getElementById('forgot-request-error');
+  const resetErrEl = document.getElementById('forgot-reset-error');
+  if (reqErrEl) { reqErrEl.style.display = 'none'; reqErrEl.textContent = ''; }
+  if (isResend && resetErrEl) { resetErrEl.style.display = 'none'; resetErrEl.textContent = ''; }
+
+  if (isResend && forgotResendCooldown > 0) return;
+
+  const phoneCodeEl = document.getElementById('forgot-phone-code');
+  const phoneEl = document.getElementById('forgot-phone');
+  const countryCode = phoneCodeEl ? phoneCodeEl.value : '+91';
+  const rawPhone = phoneEl ? phoneEl.value.trim() : '';
+  const cleanDigits = rawPhone.replace(/\D/g, '');
+
+  const showReqError = (msg) => {
+    showToast(msg, 'error');
+    const targetErrEl = isResend && resetErrEl ? resetErrEl : reqErrEl;
+    if (targetErrEl) {
+      targetErrEl.textContent = msg;
+      targetErrEl.style.display = 'block';
+    }
+  };
+
+  if (cleanDigits.length < 7) {
+    showReqError('Please enter a valid registered mobile number.');
     return;
+  }
+
+  const mobileNumber = rawPhone.startsWith('+') ? ('+' + cleanDigits) : cleanDigits;
+  const submitBtn = document.getElementById('btn-submit-forgot-request');
+  const resendBtn = document.getElementById('btn-forgot-resend');
+  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Generate OTP';
+
+  if (isResend && resendBtn) {
+    resendBtn.disabled = true;
+    resendBtn.textContent = 'Sending...';
+  } else if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.innerHTML = '<span style="display:inline-flex; align-items:center; gap:8px;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="animation:spin 0.8s linear infinite"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10"/></svg> Sending OTP...</span>';
   }
 
   try {
     const res = await fetch('/api/auth/forgot-password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email })
+      body: JSON.stringify({ countryCode, mobileNumber })
     });
     const data = await res.json();
 
     if (!res.ok) {
-      showToast(data.error || 'Recovery request failed.', 'error');
+      showReqError(data.error || 'Unable to send SMS OTP.');
+      if (isResend && resendBtn) {
+        resendBtn.disabled = false;
+        resendBtn.textContent = 'Resend OTP';
+      }
       return;
     }
 
-    activeForgotResetToken = data.resetToken;
-    document.getElementById('forgot-step-1').style.display = 'none';
-    document.getElementById('forgot-step-2').style.display = 'block';
-    document.getElementById('forgot-code-dev-hint').textContent = data.recoveryCode;
-    document.getElementById('forgot-code-input').value = data.recoveryCode;
+    activeForgotResetToken = data.resetToken || null;
 
-    showToast('Recovery code generated. Please set your new password.', 'info');
+    const codeInput = document.getElementById('forgot-code-input');
+    if (codeInput) codeInput.value = '';
+    if (!isResend) {
+      const newPassInput = document.getElementById('forgot-new-password');
+      if (newPassInput) newPassInput.value = '';
+      const confirmPassInput = document.getElementById('forgot-confirm-password');
+      if (confirmPassInput) confirmPassInput.value = '';
+    }
+
+    const maskedEl = document.getElementById('forgot-masked-mobile');
+    if (maskedEl) maskedEl.textContent = data.maskedMobile || 'your registered mobile number';
+
+    const step1 = document.getElementById('forgot-step-1');
+    const step2 = document.getElementById('forgot-step-2');
+    if (step1) step1.style.display = 'none';
+    if (step2) step2.style.display = 'block';
+
+    startForgotResendCooldown(30);
+    showToast(data.message || '6-digit SMS OTP sent to your registered mobile number.', 'info');
   } catch (e) {
-    showToast('Network error while requesting recovery code.', 'error');
+    showReqError('Network error while requesting SMS OTP.');
+    if (isResend && resendBtn) {
+      resendBtn.disabled = false;
+      resendBtn.textContent = 'Resend OTP';
+    }
+  } finally {
+    if (!isResend && submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = originalBtnText;
+    }
   }
 }
 
 async function handleForgotResetSubmit() {
-  if (!activeForgotResetToken) return;
+  const resetErrEl = document.getElementById('forgot-reset-error');
+  if (resetErrEl) { resetErrEl.style.display = 'none'; resetErrEl.textContent = ''; }
+
+  const showResetError = (msg) => {
+    showToast(msg, 'error');
+    if (resetErrEl) {
+      resetErrEl.textContent = msg;
+      resetErrEl.style.display = 'block';
+    }
+  };
+
+  if (!activeForgotResetToken) {
+    showResetError('Recovery session expired. Please request a new OTP.');
+    return;
+  }
+
   const code = document.getElementById('forgot-code-input').value.trim();
   const newPassword = document.getElementById('forgot-new-password').value;
   const confirmPassword = document.getElementById('forgot-confirm-password').value;
 
-  if (newPassword !== confirmPassword) {
-    showToast('New passwords do not match.', 'error');
+  if (!/^\d{6}$/.test(code)) {
+    showResetError('Please enter the 6-digit SMS OTP.');
     return;
+  }
+
+  if (newPassword.length < 6) {
+    showResetError('Password must be at least 6 characters long.');
+    return;
+  }
+
+  if (newPassword !== confirmPassword) {
+    showResetError('New passwords do not match.');
+    return;
+  }
+
+  const submitBtn = document.getElementById('btn-submit-forgot-reset');
+  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Save New Password &amp; Log In';
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.innerHTML = '<span style="display:inline-flex; align-items:center; gap:8px;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="animation:spin 0.8s linear infinite"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10"/></svg> Resetting Password...</span>';
   }
 
   try {
@@ -1189,14 +1585,23 @@ async function handleForgotResetSubmit() {
     const data = await res.json();
 
     if (!res.ok) {
-      showToast(data.error || 'Password reset failed.', 'error');
+      if (res.status === 429) {
+        activeForgotResetToken = null;
+      }
+      showResetError(data.error || 'Password reset failed.');
       return;
     }
 
+    resetForgotPasswordView();
     showToast(data.message || 'Password has been reset! Please sign in with your new password.', 'success');
     showAuthView('login');
   } catch (e) {
-    showToast('Network error while resetting password.', 'error');
+    showResetError('Network error while resetting password.');
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = originalBtnText;
+    }
   }
 }
 

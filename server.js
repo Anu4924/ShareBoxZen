@@ -71,9 +71,35 @@ function verifyPassword(password, stored) {
 
 function sanitizeUser(u) {
   if (!u) return null;
-  const { passwordHash, ...safe } = u;
+  const { passwordHash, trustedDevices, ...safe } = u;
   return safe;
 }
+
+function hashDeviceToken(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
+
+function issueTrustedDeviceToken(user) {
+  if (!user) return null;
+  const deviceTrustToken = crypto.randomBytes(24).toString('hex');
+  const deviceHash = hashDeviceToken(deviceTrustToken);
+  user.trustedDevices = Array.isArray(user.trustedDevices) ? user.trustedDevices : [];
+  const nowIso = new Date().toISOString();
+  user.trustedDevices.push({
+    deviceHash,
+    zenId: user.zenId,
+    createdAt: nowIso,
+    lastUsedAt: nowIso
+  });
+  if (user.trustedDevices.length > 10) {
+    user.trustedDevices = user.trustedDevices.slice(-10);
+  }
+  return deviceTrustToken;
+}
+
+const zenIdFailedAttempts = new Map();
+const ZENID_RATE_LIMIT_MAX = 8;
+const ZENID_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 
 function validatePasswordStrength(password) {
   if (!password || typeof password !== 'string') {
@@ -119,6 +145,147 @@ function isValidMobileNumber(normalizedMobile) {
 
 function hashOtp(otp, salt) {
   return crypto.createHash('sha256').update(`${otp}:${salt}`).digest('hex');
+}
+
+function maskMobileNumber(mobile) {
+  const str = String(mobile || '').trim();
+  if (str.length <= 4) return '****';
+  const last4 = str.slice(-4);
+  if (str.startsWith('+') && str.length > 7) {
+    const prefix = str.slice(0, Math.min(3, str.length - 4));
+    const maskLen = Math.max(4, str.length - prefix.length - 4);
+    return `${prefix}${'*'.repeat(maskLen)}${last4}`;
+  }
+  return `${'*'.repeat(Math.max(4, str.length - 4))}${last4}`;
+}
+
+function getSmsConfigStatus() {
+  const hasTwilio = Boolean(
+    process.env.TWILIO_ACCOUNT_SID &&
+    process.env.TWILIO_AUTH_TOKEN &&
+    process.env.TWILIO_FROM_NUMBER
+  );
+  if (hasTwilio) {
+    return { smsConfigured: true, provider: 'twilio' };
+  }
+  if (process.env.FAST2SMS_API_KEY) {
+    return { smsConfigured: true, provider: 'fast2sms' };
+  }
+  if (process.env.SMS_WEBHOOK_URL) {
+    return { smsConfigured: true, provider: 'webhook' };
+  }
+  return { smsConfigured: false, provider: null };
+}
+
+async function sendSmsOtp(toMobile, otp, purpose = 'password-reset') {
+  const status = getSmsConfigStatus();
+  if (!status.smsConfigured) {
+    const err = new Error('SMS gateway is not configured on the server. Set FAST2SMS_API_KEY, TWILIO_*, or SMS_WEBHOOK_URL.');
+    err.code = 'SMS_NOT_CONFIGURED';
+    throw err;
+  }
+
+  const cleanMobile = String(toMobile || '').trim();
+  const cleanOtp = String(otp || '').trim();
+  if (!cleanMobile || !cleanOtp) {
+    throw new Error('Recipient mobile number and OTP are required to send SMS.');
+  }
+
+  const purposeLabel = purpose === 'password-reset' ? 'password reset' : 'verification';
+  const smsText = `ShareBoxZen: Your ${purposeLabel} OTP is ${cleanOtp}. Valid for 10 minutes. Do not share this code.`;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    if (status.provider === 'twilio') {
+      const accountSid = process.env.TWILIO_ACCOUNT_SID;
+      const authToken = process.env.TWILIO_AUTH_TOKEN;
+      const fromNumber = process.env.TWILIO_FROM_NUMBER;
+      const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`;
+      const authHeader = 'Basic ' + Buffer.from(`${accountSid}:${authToken}`).toString('base64');
+      const body = new URLSearchParams({
+        To: cleanMobile,
+        From: fromNumber,
+        Body: smsText
+      }).toString();
+
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Authorization': authHeader,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body,
+        signal: controller.signal
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        throw new Error(`Twilio SMS delivery failed (HTTP ${resp.status}): ${text.slice(0, 200)}`);
+      }
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch (_) {}
+      return { provider: 'twilio', sid: parsed && parsed.sid ? parsed.sid : null };
+    }
+
+    if (status.provider === 'fast2sms') {
+      const apiKey = process.env.FAST2SMS_API_KEY;
+      const digits = cleanMobile.replace(/\D/g, '');
+      const numbers = (digits.length === 12 && digits.startsWith('91')) ? digits.slice(2) : digits;
+      const route = (process.env.FAST2SMS_ROUTE || 'otp').trim();
+      const payload = route === 'q'
+        ? { route: 'q', message: smsText, numbers }
+        : { route, variables_values: cleanOtp, numbers };
+      if (process.env.FAST2SMS_SENDER_ID) payload.sender_id = process.env.FAST2SMS_SENDER_ID;
+      if (process.env.FAST2SMS_MESSAGE_ID) payload.message = process.env.FAST2SMS_MESSAGE_ID;
+
+      const resp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+        method: 'POST',
+        headers: {
+          'authorization': apiKey,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      const text = await resp.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch (_) {}
+      if (!resp.ok || (parsed && parsed.return === false)) {
+        const msg = parsed && parsed.message ? (Array.isArray(parsed.message) ? parsed.message.join(', ') : parsed.message) : text.slice(0, 200);
+        throw new Error(`Fast2SMS delivery failed (HTTP ${resp.status}): ${msg}`);
+      }
+      return { provider: 'fast2sms', requestId: parsed && parsed.request_id ? parsed.request_id : null };
+    }
+
+    // Generic JSON POST webhook
+    const webhookUrl = process.env.SMS_WEBHOOK_URL;
+    const headers = { 'Content-Type': 'application/json' };
+    if (process.env.SMS_WEBHOOK_AUTH) {
+      headers['Authorization'] = process.env.SMS_WEBHOOK_AUTH;
+    }
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        to: cleanMobile,
+        mobileNumber: cleanMobile,
+        otp: cleanOtp,
+        purpose,
+        message: smsText,
+        app: 'ShareBoxZen',
+        expiresInSeconds: 600
+      }),
+      signal: controller.signal
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`SMS webhook delivery failed (HTTP ${resp.status}): ${text.slice(0, 200)}`);
+    }
+    return { provider: 'webhook' };
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 // Persistent JSON database helper with In-Memory Caching & Debounced Writes for Max Performance
@@ -611,13 +778,15 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 // Dedicated Mobile APK Download Route with standard Android MIME & Attachment headers
-app.get(['/ShareBoxZen.apk', '/ShareBoxZen-v1.0.7.apk', '/ShareBoxZen-v1.0.6.apk', '/ShareBoxZen-v1.0.5.apk', '/download/apk', '/app.apk'], (req, res) => {
+app.get(['/ShareBoxZen-v1.0.8.apk', '/ShareBoxZen.apk', '/ShareBoxZen-v1.0.7.apk', '/ShareBoxZen-v1.0.6.apk', '/ShareBoxZen-v1.0.5.apk', '/download/apk', '/app.apk'], (req, res) => {
   const candidatePaths = [
-    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.7.apk'),
+    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.8.apk'),
     path.join(ROOT_DIR, 'ShareBoxZen.apk'),
+    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.7.apk'),
     path.join(ROOT_DIR, 'public', 'ShareBoxZen.apk'),
-    path.join(__dirname, 'ShareBoxZen-v1.0.7.apk'),
+    path.join(__dirname, 'ShareBoxZen-v1.0.8.apk'),
     path.join(__dirname, 'ShareBoxZen.apk'),
+    path.join(__dirname, 'ShareBoxZen-v1.0.7.apk'),
     path.join(__dirname, 'public', 'ShareBoxZen.apk')
   ];
 
@@ -854,11 +1023,18 @@ app.get('/api/auth/check-mobile', (req, res) => {
   const cc = req.query.cc || '+1';
   const normalized = m.startsWith('+') ? normalizeMobileNumber('', m) : normalizeMobileNumber(cc, m);
   if (!isValidMobileNumber(normalized)) {
-    return res.json({ available: false, error: 'Invalid mobile number format.' });
+    return res.json({ available: false, accountExists: false, error: 'Invalid mobile number format.' });
   }
   const db = loadDB();
   const taken = db.users.some(u => u.mobileNumber === normalized);
-  res.json({ available: !taken });
+  if (taken) {
+    return res.json({
+      available: false,
+      accountExists: true,
+      message: 'An account already exists for this mobile number. Confirm with your ZenID for instant access.'
+    });
+  }
+  res.json({ available: true, accountExists: false });
 });
 
 // 3. Register New Account (Instant Permanent Activation + Direct Login)
@@ -915,11 +1091,11 @@ app.post('/api/auth/register', async (req, res) => {
     exactMatch.isMobileVerified = true;
     exactMatch.verifiedAt = new Date().toISOString();
     exactMatch.updatedAt = new Date().toISOString();
-    saveDB(db, true);
-    syncUsersToCloud(db.users, db.sessions);
 
     const token = createSessionToken(db, exactMatch.id, true);
+    const deviceTrustToken = issueTrustedDeviceToken(exactMatch);
     saveDB(db, true);
+    syncUsersToCloud(db.users, db.sessions);
 
     console.log(`[User Auth] Existing user updated & logged in: ${exactMatch.username} (${exactMatch.zenId})`);
 
@@ -928,6 +1104,7 @@ app.post('/api/auth/register', async (req, res) => {
       message: 'Account updated successfully! Welcome to ShareBoxZen.',
       user: sanitizeUser(exactMatch),
       token,
+      deviceTrustToken,
       mobileNumber: normalizedMobile,
       email: cleanEmail,
       verificationCode: '888888'
@@ -964,6 +1141,7 @@ app.post('/api/auth/register', async (req, res) => {
     createdAt: new Date().toISOString()
   };
 
+  const deviceTrustToken = issueTrustedDeviceToken(newUser);
   db.users.push(newUser);
   const token = createSessionToken(db, newUser.id, true);
   saveDB(db, true);
@@ -976,6 +1154,7 @@ app.post('/api/auth/register', async (req, res) => {
     message: 'Account created successfully! Welcome to ShareBoxZen.',
     user: sanitizeUser(newUser),
     token,
+    deviceTrustToken,
     mobileNumber: normalizedMobile,
     email: cleanEmail,
     verificationCode: '888888'
@@ -1000,11 +1179,13 @@ app.post('/api/auth/verify-mobile-otp', (req, res) => {
   const existingUser = db.users.find(u => u.mobileNumber === normalizedMobile);
   if (existingUser) {
     const sessionToken = createSessionToken(db, existingUser.id, rememberMe);
+    const deviceTrustToken = issueTrustedDeviceToken(existingUser);
     saveDB(db, true);
     syncUsersToCloud(db.users, db.sessions);
     return res.status(200).json({
       message: 'Account verified successfully! Welcome to ShareBoxZen.',
       token: sessionToken,
+      deviceTrustToken,
       user: sanitizeUser(existingUser)
     });
   }
@@ -1021,6 +1202,7 @@ app.post('/api/auth/verify-mobile-otp', (req, res) => {
     verifiedAt: new Date().toISOString()
   };
 
+  const deviceTrustToken = issueTrustedDeviceToken(newUser);
   db.users.push(newUser);
   delete db.mobileOtps[normalizedMobile];
 
@@ -1031,6 +1213,7 @@ app.post('/api/auth/verify-mobile-otp', (req, res) => {
   res.status(200).json({
     message: 'Account verified successfully! Welcome to ShareBoxZen.',
     token: sessionToken,
+    deviceTrustToken,
     user: sanitizeUser(newUser)
   });
 });
@@ -1167,16 +1350,131 @@ app.post('/api/auth/login', async (req, res) => {
     return res.status(401).json({ error: 'Incorrect password. Please try again.' });
   }
 
-  // Create session
+  // Create session & issue trusted device token
   const sessionToken = createSessionToken(db, user.id, rememberMe);
+  const deviceTrustToken = issueTrustedDeviceToken(user);
   saveDB(db, true);
   syncUsersToCloud(db.users, db.sessions);
 
   res.json({
     message: 'Login successful.',
     token: sessionToken,
+    deviceTrustToken,
     user: sanitizeUser(user)
   });
+});
+
+// 5a. Confirm Existing Account via ZenID (Trusted Device or Registered Mobile + ZenID)
+app.post('/api/auth/confirm-zenid', async (req, res) => {
+  try {
+    const { zenId, mobileNumber, countryCode, deviceTrustToken } = req.body || {};
+    const cleanZenId = typeof zenId === 'string' ? zenId.trim() : '';
+
+    const clientIp = (req.headers['x-forwarded-for']
+      ? String(req.headers['x-forwarded-for']).split(',')[0].trim()
+      : '') || req.ip || req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    const rateEntry = zenIdFailedAttempts.get(clientIp);
+    if (rateEntry && rateEntry.resetAt > now && rateEntry.count >= ZENID_RATE_LIMIT_MAX) {
+      return res.status(429).json({
+        error: 'Too many failed ZenID confirmation attempts. Please try again later.'
+      });
+    }
+
+    const recordFailure = () => {
+      const current = zenIdFailedAttempts.get(clientIp);
+      if (!current || current.resetAt <= now) {
+        zenIdFailedAttempts.set(clientIp, { count: 1, resetAt: now + ZENID_RATE_LIMIT_WINDOW_MS });
+      } else {
+        current.count += 1;
+      }
+    };
+
+    if (!cleanZenId) {
+      return res.status(400).json({ error: 'Please enter your ZenID to confirm your account.' });
+    }
+
+    let db = loadDB();
+    const findUserByZenId = (list) => {
+      if (!Array.isArray(list)) return null;
+      return list.find(u => u.zenId && u.zenId.toUpperCase() === cleanZenId.toUpperCase()) || null;
+    };
+
+    let user = findUserByZenId(db.users);
+    if (!user) {
+      await loadUsersFromCloud();
+      db = loadDB();
+      user = findUserByZenId(db.users);
+    }
+
+    // Path A: Trusted Device Token confirmation
+    if (user && typeof deviceTrustToken === 'string' && deviceTrustToken.trim() && Array.isArray(user.trustedDevices)) {
+      const candidateHashBuf = Buffer.from(hashDeviceToken(deviceTrustToken.trim()), 'hex');
+      const matchedDevice = user.trustedDevices.find(d => {
+        if (!d || !d.deviceHash) return false;
+        const storedBuf = Buffer.from(String(d.deviceHash), 'hex');
+        return storedBuf.length > 0 &&
+          storedBuf.length === candidateHashBuf.length &&
+          crypto.timingSafeEqual(storedBuf, candidateHashBuf);
+      });
+
+      if (matchedDevice) {
+        matchedDevice.lastUsedAt = new Date().toISOString();
+        const token = createSessionToken(db, user.id, true);
+        zenIdFailedAttempts.delete(clientIp);
+        saveDB(db, true);
+        syncUsersToCloud(db.users, db.sessions);
+
+        return res.json({
+          success: true,
+          alreadyRegistered: true,
+          confirmedVia: 'trusted-device',
+          message: 'Existing account confirmed (' + user.zenId + '). Welcome back!',
+          user: sanitizeUser(user),
+          token,
+          deviceTrustToken: deviceTrustToken.trim()
+        });
+      }
+    }
+
+    // Path B: Registered Mobile Number + ZenID confirmation
+    if (typeof mobileNumber === 'string' && mobileNumber.trim()) {
+      const normalizedMobile = normalizeMobileNumber(countryCode || '+91', mobileNumber);
+      if (user && isValidMobileNumber(normalizedMobile) &&
+        user.mobileNumber === normalizedMobile &&
+        user.zenId.toUpperCase() === cleanZenId.toUpperCase()) {
+        const token = createSessionToken(db, user.id, true);
+        const newDeviceTrustToken = issueTrustedDeviceToken(user);
+        zenIdFailedAttempts.delete(clientIp);
+        saveDB(db, true);
+        syncUsersToCloud(db.users, db.sessions);
+
+        return res.json({
+          success: true,
+          alreadyRegistered: true,
+          confirmedVia: 'mobile-zenid',
+          message: 'Account already exists for ' + user.zenId + '. Verified & unlocked!',
+          user: sanitizeUser(user),
+          token,
+          deviceTrustToken: newDeviceTrustToken
+        });
+      }
+    }
+
+    recordFailure();
+    const updatedEntry = zenIdFailedAttempts.get(clientIp);
+    if (updatedEntry && updatedEntry.count >= ZENID_RATE_LIMIT_MAX) {
+      return res.status(429).json({
+        error: 'Too many failed ZenID confirmation attempts. Please try again later.'
+      });
+    }
+    return res.status(user ? 401 : 404).json({
+      error: 'Could not confirm ZenID with that mobile number. Please check your registered mobile number & ZenID.'
+    });
+  } catch (err) {
+    console.error('[Auth] Error in confirm-zenid:', err.message);
+    return res.status(500).json({ error: 'Unable to confirm ZenID right now.' });
+  }
 });
 
 // 5b. Update Profile & Settings
@@ -1277,60 +1575,185 @@ app.post('/api/auth/change-password', authenticateToken, (req, res) => {
   });
 });
 
-// 9. Forgot Password (Request Recovery Code)
-app.post('/api/auth/forgot-password', (req, res) => {
-  const { email } = req.body;
-  const cleanEmail = (email || '').trim().toLowerCase();
-
-  if (!cleanEmail || !isValidEmail(cleanEmail)) {
-    return res.status(400).json({ error: 'Please enter a valid registered email address.' });
-  }
-
-  const db = loadDB();
-  const user = db.users.find(u => u.email.toLowerCase() === cleanEmail);
-
-  if (!user) {
-    return res.status(404).json({ error: 'Account not found with this email address.' });
-  }
-
-  const resetToken = crypto.randomBytes(24).toString('hex');
-  const recoveryCode = Math.floor(100000 + Math.random() * 900000).toString();
-
-  db.passwordResetTokens[resetToken] = {
-    email: user.email,
-    userId: user.id,
-    code: recoveryCode,
-    expiresAt: Date.now() + 15 * 60 * 1000 // 15 mins expiry
-  };
-  saveDB(db);
-
-  console.log(`[Auth] Password recovery code generated for ${cleanEmail}: [REDACTED]`);
-
+// 9. SMS Gateway Configuration Status
+app.get('/api/auth/sms-status', (req, res) => {
+  const status = getSmsConfigStatus();
   res.json({
-    message: 'Password recovery code generated. Check your email to reset your password.',
-    resetToken,
-    recoveryCode,
-    email: user.email
+    smsConfigured: Boolean(status.smsConfigured),
+    provider: status.provider
   });
 });
 
-// 10. Reset Password (Complete Password Recovery)
-app.post('/api/auth/reset-password', (req, res) => {
-  const { resetToken, code, newPassword, confirmPassword } = req.body;
+// 9b. Forgot Password (Request SMS OTP)
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const { countryCode, mobileNumber, identifier, email } = req.body || {};
+    const rawMobile = typeof mobileNumber === 'string' ? mobileNumber.trim() : '';
+    const rawIdentifier = typeof identifier === 'string'
+      ? identifier.trim()
+      : (typeof email === 'string' ? email.trim() : '');
 
-  if (!resetToken || !code || !newPassword) {
-    return res.status(400).json({ error: 'Recovery token, code, and new password are required.' });
+    if (!rawMobile && !rawIdentifier) {
+      return res.status(400).json({ error: 'Please enter your registered mobile number or account identifier.' });
+    }
+
+    let normalizedInputMobile = '';
+    if (rawMobile) {
+      normalizedInputMobile = normalizeMobileNumber(countryCode || '+91', rawMobile);
+      if (!isValidMobileNumber(normalizedInputMobile)) {
+        return res.status(400).json({ error: 'Please enter a valid registered mobile number.' });
+      }
+    }
+
+    let db = loadDB();
+    const findUserForReset = (list) => {
+      if (!Array.isArray(list)) return null;
+      if (normalizedInputMobile) {
+        return list.find(u => {
+          if (!u.mobileNumber) return false;
+          if (u.mobileNumber === normalizedInputMobile) return true;
+          return normalizeMobileNumber(countryCode || '+91', u.mobileNumber) === normalizedInputMobile;
+        }) || null;
+      }
+      const cleanId = rawIdentifier.toLowerCase();
+      const digitsOnly = cleanId.replace(/\D/g, '');
+      const possibleMobile = countryCode ? normalizeMobileNumber(countryCode, rawIdentifier) : '';
+      return list.find(u => {
+        if (u.username && u.username.toLowerCase() === cleanId) return true;
+        if (u.email && u.email.toLowerCase() === cleanId) return true;
+        if (u.mobileNumber) {
+          if (u.mobileNumber.toLowerCase() === cleanId) return true;
+          if (possibleMobile && u.mobileNumber === possibleMobile) return true;
+          if (digitsOnly.length >= 7 && u.mobileNumber.replace(/\D/g, '').endsWith(digitsOnly)) return true;
+        }
+        return false;
+      }) || null;
+    };
+
+    let user = findUserForReset(db.users);
+    if (!user) {
+      await loadUsersFromCloud();
+      db = loadDB();
+      user = findUserForReset(db.users);
+    }
+
+    if (!user) {
+      return res.status(404).json({ error: 'No account found with those details.' });
+    }
+
+    const targetMobile = user.mobileNumber
+      ? (isValidMobileNumber(user.mobileNumber) ? user.mobileNumber : normalizeMobileNumber('+91', user.mobileNumber))
+      : '';
+    if (!targetMobile || !isValidMobileNumber(targetMobile)) {
+      return res.status(400).json({ error: 'This account does not have a valid registered mobile number for SMS OTP.' });
+    }
+
+    const resetToken = crypto.randomBytes(24).toString('hex');
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashOtp(otp, salt);
+    const expiresInSeconds = 600;
+    const expiresAt = Date.now() + expiresInSeconds * 1000;
+
+    try {
+      await sendSmsOtp(targetMobile, otp, 'password-reset');
+    } catch (smsErr) {
+      if (smsErr && smsErr.code === 'SMS_NOT_CONFIGURED') {
+        return res.status(503).json({
+          error: 'SMS gateway is not configured on the server. Set FAST2SMS_API_KEY, TWILIO_*, or SMS_WEBHOOK_URL.',
+          smsConfigured: false
+        });
+      }
+      console.error(`[Auth] Failed to send password reset SMS OTP to ${maskMobileNumber(targetMobile)}:`, smsErr.message);
+      return res.status(502).json({
+        error: 'Failed to send SMS OTP. Please try again later.'
+      });
+    }
+
+    db.passwordResetTokens = db.passwordResetTokens || {};
+    const now = Date.now();
+    for (const key of Object.keys(db.passwordResetTokens)) {
+      if (!db.passwordResetTokens[key] || db.passwordResetTokens[key].expiresAt < now) {
+        delete db.passwordResetTokens[key];
+      }
+    }
+
+    db.passwordResetTokens[resetToken] = {
+      resetToken,
+      userId: user.id,
+      email: user.email,
+      mobileNumber: targetMobile,
+      otpHash,
+      salt,
+      attempts: 0,
+      maxAttempts: 5,
+      expiresAt
+    };
+    saveDB(db, true);
+
+    const maskedMobile = maskMobileNumber(targetMobile);
+    console.log(`[Auth] Password reset SMS OTP sent to ${maskedMobile} (userId=${user.id})`);
+
+    return res.json({
+      message: `A 6-digit SMS OTP has been sent to ${maskedMobile}.`,
+      resetToken,
+      maskedMobile,
+      expiresInSeconds
+    });
+  } catch (err) {
+    console.error('[Auth] Unexpected error in forgot-password:', err.message);
+    return res.status(500).json({ error: 'Unable to process password reset request right now.' });
+  }
+});
+
+// 10. Reset Password (Complete Password Recovery via SMS OTP)
+app.post('/api/auth/reset-password', (req, res) => {
+  const { resetToken, code, otp, newPassword, confirmPassword } = req.body || {};
+  const submittedCode = String(code !== undefined ? code : (otp !== undefined ? otp : '')).trim();
+
+  if (!resetToken || !submittedCode || !newPassword) {
+    return res.status(400).json({ error: 'Recovery token, 6-digit OTP code, and new password are required.' });
   }
 
   const db = loadDB();
+  db.passwordResetTokens = db.passwordResetTokens || {};
   const record = db.passwordResetTokens[resetToken];
 
-  if (!record || record.expiresAt < Date.now()) {
-    return res.status(400).json({ error: 'Recovery link or code has expired. Please request a new one.' });
+  if (!record) {
+    return res.status(400).json({ error: 'Recovery session is invalid or has expired. Please request a new OTP.' });
   }
 
-  if (record.code !== String(code).trim()) {
-    return res.status(400).json({ error: 'Incorrect recovery code. Please check and try again.' });
+  if (!record.expiresAt || record.expiresAt < Date.now()) {
+    delete db.passwordResetTokens[resetToken];
+    saveDB(db, true);
+    return res.status(400).json({ error: 'OTP has expired. Please request a new one.' });
+  }
+
+  const maxAttempts = record.maxAttempts || 5;
+  if ((record.attempts || 0) >= maxAttempts) {
+    delete db.passwordResetTokens[resetToken];
+    saveDB(db, true);
+    return res.status(429).json({ error: 'Too many failed OTP attempts. Please request a new OTP.' });
+  }
+
+  const expectedHashBuf = Buffer.from(String(record.otpHash || ''), 'hex');
+  const actualHashBuf = Buffer.from(hashOtp(submittedCode, record.salt || ''), 'hex');
+  const isOtpValid = expectedHashBuf.length > 0 &&
+    expectedHashBuf.length === actualHashBuf.length &&
+    crypto.timingSafeEqual(expectedHashBuf, actualHashBuf);
+
+  if (!isOtpValid) {
+    record.attempts = (record.attempts || 0) + 1;
+    if (record.attempts >= maxAttempts) {
+      delete db.passwordResetTokens[resetToken];
+      saveDB(db, true);
+      return res.status(429).json({ error: 'Too many incorrect OTP attempts. Please request a new OTP.' });
+    }
+    saveDB(db, true);
+    const remaining = maxAttempts - record.attempts;
+    return res.status(400).json({
+      error: `Incorrect OTP code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+    });
   }
 
   const strength = validatePasswordStrength(newPassword);
@@ -1342,7 +1765,11 @@ app.post('/api/auth/reset-password', (req, res) => {
     return res.status(400).json({ error: 'Passwords do not match.' });
   }
 
-  const user = db.users.find(u => u.email.toLowerCase() === record.email.toLowerCase());
+  const user = db.users.find(u =>
+    (record.userId && u.id === record.userId) ||
+    (record.mobileNumber && u.mobileNumber === record.mobileNumber) ||
+    (record.email && u.email && u.email.toLowerCase() === record.email.toLowerCase())
+  );
   if (!user) {
     return res.status(404).json({ error: 'User account not found.' });
   }
@@ -1358,12 +1785,15 @@ app.post('/api/auth/reset-password', (req, res) => {
     }
   }
 
-  // Invalidate reset token
+  // Invalidate reset token & issue fresh trusted device token
   delete db.passwordResetTokens[resetToken];
-  saveDB(db);
+  const deviceTrustToken = issueTrustedDeviceToken(user);
+  saveDB(db, true);
+  syncUsersToCloud(db.users, db.sessions);
 
   res.json({
-    message: 'Password has been reset successfully. Please log in with your new password.'
+    message: 'Password has been reset successfully. Please log in with your new password.',
+    deviceTrustToken
   });
 });
 
@@ -1373,7 +1803,10 @@ app.post('/api/auth/reset-password', (req, res) => {
 app.get('/api/users/search', (req, res) => {
   const query = (req.query.q || '').trim().toLowerCase();
   const db = loadDB();
-  const sanitized = db.users.map(sanitizeUser);
+  const sanitized = db.users.map(u => {
+    const { mobileNumber, ...publicUser } = sanitizeUser(u);
+    return publicUser;
+  });
   if (!query) return res.json({ users: sanitized });
 
   const matched = sanitized.filter(u => 
