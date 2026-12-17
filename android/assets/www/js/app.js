@@ -192,20 +192,20 @@ function showAuthView(viewName) {
   refreshSavedZenIdUI();
 
   const btnCreateTab = document.getElementById('btn-switch-to-create-tab');
-  const btnLoginTab = document.getElementById('btn-switch-to-login-tab');
-  const btnLoginCreateTab = document.getElementById('btn-login-to-create-tab');
-  const btnLoginLoginTab = document.getElementById('btn-login-to-login-tab');
+  const btnZenTab = document.getElementById('btn-switch-to-login-tab');
+  const btnZenCreateTab = document.getElementById('btn-zenid-to-create-tab');
+  const btnZenPrimaryTab = document.getElementById('btn-zenid-to-zenid-tab');
 
   if (viewName === 'register') {
     if (btnCreateTab) btnCreateTab.classList.add('active');
-    if (btnLoginTab) btnLoginTab.classList.remove('active');
-    if (btnLoginCreateTab) btnLoginCreateTab.classList.add('active');
-    if (btnLoginLoginTab) btnLoginLoginTab.classList.remove('active');
-  } else if (viewName === 'login') {
+    if (btnZenTab) btnZenTab.classList.remove('active');
+    if (btnZenCreateTab) btnZenCreateTab.classList.add('active');
+    if (btnZenPrimaryTab) btnZenPrimaryTab.classList.remove('active');
+  } else if (viewName === 'zenid' || viewName === 'login') {
     if (btnCreateTab) btnCreateTab.classList.remove('active');
-    if (btnLoginTab) btnLoginTab.classList.add('active');
-    if (btnLoginCreateTab) btnLoginCreateTab.classList.remove('active');
-    if (btnLoginLoginTab) btnLoginLoginTab.classList.add('active');
+    if (btnZenTab) btnZenTab.classList.add('active');
+    if (btnZenCreateTab) btnZenCreateTab.classList.remove('active');
+    if (btnZenPrimaryTab) btnZenPrimaryTab.classList.add('active');
   }
 }
 window.showAuthView = showAuthView;
@@ -508,12 +508,7 @@ async function initAuthSystem() {
   }
 
   refreshSavedZenIdUI();
-  const hasAccount = localStorage.getItem('shareboxzen_has_account') === 'true';
-  if (hasAccount) {
-    showAuthView('login');
-  } else {
-    showAuthView('register');
-  }
+  showZenIdConfirmView();
 }
 
 function setupAuthEventListeners() {
@@ -526,10 +521,10 @@ function setupAuthEventListeners() {
   bindClick('btn-login-to-create-tab', () => showAuthView('register'));
   bindClick('link-goto-register', () => showAuthView('register'));
 
-  bindClick('btn-switch-to-login-tab', () => showAuthView('login'));
-  bindClick('btn-login-to-login-tab', () => showAuthView('login'));
-  bindClick('link-goto-login', () => showAuthView('login'));
-  bindClick('link-forgot-back-login', () => showAuthView('login'));
+  bindClick('btn-switch-to-login-tab', () => showZenIdConfirmView());
+  bindClick('btn-login-to-login-tab', () => showZenIdConfirmView());
+  bindClick('link-goto-login', () => showZenIdConfirmView());
+  bindClick('link-forgot-back-login', () => showZenIdConfirmView());
   bindClick('link-verify-back', () => showAuthView('register'));
   bindClick('link-goto-forgot', () => {
     resetForgotPasswordView();
@@ -938,8 +933,10 @@ async function handleRegisterSubmit() {
   const phoneCode = document.getElementById('reg-phone-code').value;
   const rawPhone = document.getElementById('reg-phone').value.trim().replace(/\D/g, '');
   const mobileNumber = phoneCode + rawPhone;
-  const password = document.getElementById('reg-password').value;
-  const confirmPassword = document.getElementById('reg-confirm-password').value;
+  const regPwdEl = document.getElementById('reg-password');
+  const regConfPwdEl = document.getElementById('reg-confirm-password');
+  const password = regPwdEl ? regPwdEl.value : '';
+  const confirmPassword = regConfPwdEl ? regConfPwdEl.value : '';
   const agreedTerms = document.getElementById('reg-terms').checked;
 
   if (!agreedTerms) {
@@ -956,31 +953,36 @@ async function handleRegisterSubmit() {
     return;
   }
 
-  if (password.length < 6) {
+  if (regPwdEl && password.length < 6) {
     const msg = 'Password must be at least 6 characters long.';
     showToast(msg, 'error');
     if (regErrEl) { regErrEl.textContent = msg; regErrEl.style.display = 'block'; }
     return;
   }
 
-  if (password !== confirmPassword) {
+  if (regPwdEl && regConfPwdEl && password !== confirmPassword) {
     const msg = 'Passwords do not match. Please verify.';
     showToast(msg, 'error');
     if (regErrEl) { regErrEl.textContent = msg; regErrEl.style.display = 'block'; }
     return;
   }
 
-  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Create Permanent Account';
+  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Create My ZenID';
   if (submitBtn) {
     submitBtn.disabled = true;
-    submitBtn.innerHTML = '<span style="display:inline-flex; align-items:center; gap:8px;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="animation:spin 0.8s linear infinite"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10"/></svg> Creating Account...</span>';
+    submitBtn.innerHTML = '<span style="display:inline-flex; align-items:center; gap:8px;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="animation:spin 0.8s linear infinite"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10"/></svg> Creating ZenID...</span>';
   }
 
   try {
+    const regPayload = { name, username, email, countryCode: phoneCode, mobileNumber, agreedTerms };
+    if (password) {
+      regPayload.password = password;
+      regPayload.confirmPassword = confirmPassword;
+    }
     const res = await fetch('/api/auth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, username, email, countryCode: phoneCode, mobileNumber, password, confirmPassword, agreedTerms })
+      body: JSON.stringify(regPayload)
     });
     const data = await res.json();
 
@@ -1005,7 +1007,7 @@ async function handleRegisterSubmit() {
         overlay.classList.add('hidden');
         overlay.style.setProperty('display', 'none', 'important');
       }
-      showToast(`Welcome, ${data.user.name || data.user.username}! Your permanent account is ready.`, 'success');
+      showToast(`Welcome, ${data.user.name || data.user.username}! Your ZenID is ${data.user.zenId}.`, 'success');
       return;
     }
 
@@ -1166,7 +1168,7 @@ async function submitConfirmZenId({ zenId, countryCode, mobileNumber, deviceTrus
     }
   };
 
-  const cleanZenId = (zenId || '').trim().toUpperCase();
+  const cleanZenId = (zenId || '').trim();
   if (!cleanZenId) {
     showZenError('Please enter your ZenID (e.g. ZEN-1234-ABCD).');
     return false;
@@ -1328,7 +1330,7 @@ async function handleLogout() {
     overlay.classList.remove('hidden');
     overlay.style.setProperty('display', 'flex', 'important');
   }
-  showAuthView('login');
+  showZenIdConfirmView();
   showToast('You have been logged out successfully.', 'info');
 }
 
@@ -1427,10 +1429,6 @@ function resetForgotPasswordView() {
 
   const codeInput = document.getElementById('forgot-code-input');
   if (codeInput) codeInput.value = '';
-  const newPassInput = document.getElementById('forgot-new-password');
-  if (newPassInput) newPassInput.value = '';
-  const confirmPassInput = document.getElementById('forgot-confirm-password');
-  if (confirmPassInput) confirmPassInput.value = '';
   const maskedEl = document.getElementById('forgot-masked-mobile');
   if (maskedEl) maskedEl.textContent = '';
 }
@@ -1466,7 +1464,7 @@ async function handleForgotRequest(isResend = false) {
   const mobileNumber = rawPhone.startsWith('+') ? ('+' + cleanDigits) : cleanDigits;
   const submitBtn = document.getElementById('btn-submit-forgot-request');
   const resendBtn = document.getElementById('btn-forgot-resend');
-  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Generate OTP';
+  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Send SMS OTP';
 
   if (isResend && resendBtn) {
     resendBtn.disabled = true;
@@ -1477,7 +1475,7 @@ async function handleForgotRequest(isResend = false) {
   }
 
   try {
-    const res = await fetch('/api/auth/forgot-password', {
+    const res = await fetch('/api/auth/forgot-zenid', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ countryCode, mobileNumber })
@@ -1493,16 +1491,10 @@ async function handleForgotRequest(isResend = false) {
       return;
     }
 
-    activeForgotResetToken = data.resetToken || null;
+    activeForgotResetToken = data.recoveryToken || null;
 
     const codeInput = document.getElementById('forgot-code-input');
     if (codeInput) codeInput.value = '';
-    if (!isResend) {
-      const newPassInput = document.getElementById('forgot-new-password');
-      if (newPassInput) newPassInput.value = '';
-      const confirmPassInput = document.getElementById('forgot-confirm-password');
-      if (confirmPassInput) confirmPassInput.value = '';
-    }
 
     const maskedEl = document.getElementById('forgot-masked-mobile');
     if (maskedEl) maskedEl.textContent = data.maskedMobile || 'your registered mobile number';
@@ -1541,62 +1533,47 @@ async function handleForgotResetSubmit() {
   };
 
   if (!activeForgotResetToken) {
-    showResetError('Recovery session expired. Please request a new OTP.');
+    showResetError('Recovery session expired. Please request a new SMS OTP.');
     return;
   }
 
   const code = document.getElementById('forgot-code-input').value.trim();
-  const newPassword = document.getElementById('forgot-new-password').value;
-  const confirmPassword = document.getElementById('forgot-confirm-password').value;
-
   if (!/^\d{6}$/.test(code)) {
     showResetError('Please enter the 6-digit SMS OTP.');
     return;
   }
 
-  if (newPassword.length < 6) {
-    showResetError('Password must be at least 6 characters long.');
-    return;
-  }
-
-  if (newPassword !== confirmPassword) {
-    showResetError('New passwords do not match.');
-    return;
-  }
-
   const submitBtn = document.getElementById('btn-submit-forgot-reset');
-  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Save New Password &amp; Log In';
+  const originalBtnText = submitBtn ? submitBtn.innerHTML : 'Verify OTP &amp; Unlock ZenID';
   if (submitBtn) {
     submitBtn.disabled = true;
-    submitBtn.innerHTML = '<span style="display:inline-flex; align-items:center; gap:8px;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="animation:spin 0.8s linear infinite"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10"/></svg> Resetting Password...</span>';
+    submitBtn.innerHTML = '<span style="display:inline-flex; align-items:center; gap:8px;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="animation:spin 0.8s linear infinite"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10"/></svg> Verifying OTP...</span>';
   }
 
   try {
-    const res = await fetch('/api/auth/reset-password', {
+    const res = await fetch('/api/auth/verify-forgot-zenid', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        resetToken: activeForgotResetToken,
-        code,
-        newPassword,
-        confirmPassword
+        recoveryToken: activeForgotResetToken,
+        code
       })
     });
     const data = await res.json();
 
-    if (!res.ok) {
+    if (!res.ok || !data.token || !data.user) {
       if (res.status === 429) {
         activeForgotResetToken = null;
       }
-      showResetError(data.error || 'Password reset failed.');
+      showResetError(data.error || 'OTP verification failed.');
       return;
     }
 
     resetForgotPasswordView();
-    showToast(data.message || 'Password has been reset! Please sign in with your new password.', 'success');
-    showAuthView('login');
+    setAuthenticatedUser(data.user, data.token, true, data.deviceTrustToken);
+    showToast(data.message || `Verified! Your ZenID is ${data.zenId}`, 'success');
   } catch (e) {
-    showResetError('Network error while resetting password.');
+    showResetError('Network error while verifying SMS OTP.');
   } finally {
     if (submitBtn) {
       submitBtn.disabled = false;

@@ -191,7 +191,9 @@ async function sendSmsOtp(toMobile, otp, purpose = 'password-reset') {
     throw new Error('Recipient mobile number and OTP are required to send SMS.');
   }
 
-  const purposeLabel = purpose === 'password-reset' ? 'password reset' : 'verification';
+  const purposeLabel = purpose === 'forgot-zenid'
+    ? 'ZenID recovery'
+    : (purpose === 'password-reset' ? 'password reset' : 'verification');
   const smsText = `ShareBoxZen: Your ${purposeLabel} OTP is ${cleanOtp}. Valid for 10 minutes. Do not share this code.`;
 
   const controller = new AbortController();
@@ -340,6 +342,7 @@ function loadDB() {
       verificationCodes: {},
       mobileOtps: {},
       passwordResetTokens: {},
+      zenIdRecoveryTokens: {},
       transfers: {},
       shareLinks: {}
     };
@@ -359,6 +362,7 @@ function loadDB() {
   data.verificationCodes = data.verificationCodes || {};
   data.mobileOtps = data.mobileOtps || {};
   data.passwordResetTokens = data.passwordResetTokens || {};
+  data.zenIdRecoveryTokens = data.zenIdRecoveryTokens || {};
   data.transfers = data.transfers || {};
   data.shareLinks = data.shareLinks || {};
 
@@ -778,14 +782,16 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 // Dedicated Mobile APK Download Route with standard Android MIME & Attachment headers
-app.get(['/ShareBoxZen-v1.0.8.apk', '/ShareBoxZen.apk', '/ShareBoxZen-v1.0.7.apk', '/ShareBoxZen-v1.0.6.apk', '/ShareBoxZen-v1.0.5.apk', '/download/apk', '/app.apk'], (req, res) => {
+app.get(['/ShareBoxZen-v1.0.9.apk', '/ShareBoxZen-v1.0.8.apk', '/ShareBoxZen.apk', '/ShareBoxZen-v1.0.7.apk', '/ShareBoxZen-v1.0.6.apk', '/ShareBoxZen-v1.0.5.apk', '/download/apk', '/app.apk'], (req, res) => {
   const candidatePaths = [
-    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.8.apk'),
+    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.9.apk'),
     path.join(ROOT_DIR, 'ShareBoxZen.apk'),
+    path.join(ROOT_DIR, 'ShareBoxZen-v1.0.8.apk'),
     path.join(ROOT_DIR, 'ShareBoxZen-v1.0.7.apk'),
     path.join(ROOT_DIR, 'public', 'ShareBoxZen.apk'),
-    path.join(__dirname, 'ShareBoxZen-v1.0.8.apk'),
+    path.join(__dirname, 'ShareBoxZen-v1.0.9.apk'),
     path.join(__dirname, 'ShareBoxZen.apk'),
+    path.join(__dirname, 'ShareBoxZen-v1.0.8.apk'),
     path.join(__dirname, 'ShareBoxZen-v1.0.7.apk'),
     path.join(__dirname, 'public', 'ShareBoxZen.apk')
   ];
@@ -1064,14 +1070,17 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ error: 'Please enter a valid mobile number with country code.' });
   }
 
-  const strength = validatePasswordStrength(password);
-  if (!strength.valid) {
-    return res.status(400).json({ error: strength.message });
+  const hasPasswordInput = typeof password === 'string' && password.length > 0;
+  if (hasPasswordInput) {
+    const strength = validatePasswordStrength(password);
+    if (!strength.valid) {
+      return res.status(400).json({ error: strength.message });
+    }
+    if (confirmPassword !== undefined && password !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match. Please verify and try again.' });
+    }
   }
-
-  if (password !== confirmPassword) {
-    return res.status(400).json({ error: 'Passwords do not match. Please verify and try again.' });
-  }
+  const effectivePassword = hasPasswordInput ? password : crypto.randomBytes(24).toString('hex');
 
   let db = loadDB();
 
@@ -1081,7 +1090,7 @@ app.post('/api/auth/register', async (req, res) => {
     (u.mobileNumber && u.mobileNumber === normalizedMobile && u.username && u.username.toLowerCase() === cleanUsername)
   );
 
-  const passwordHash = hashPassword(password);
+  const passwordHash = hashPassword(effectivePassword);
 
   if (exactMatch) {
     // Update existing user with latest credentials and activate immediately
@@ -1584,6 +1593,185 @@ app.get('/api/auth/sms-status', (req, res) => {
   });
 });
 
+// Shared SMS OTP challenge creation & constant-time verification helpers
+async function createAndSendSmsOtp(storeMap, user, targetMobile, purpose) {
+  const token = crypto.randomBytes(24).toString('hex');
+  const otp = crypto.randomInt(100000, 1000000).toString();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const otpHash = hashOtp(otp, salt);
+  const expiresInSeconds = 600;
+  const expiresAt = Date.now() + expiresInSeconds * 1000;
+
+  await sendSmsOtp(targetMobile, otp, purpose);
+
+  const now = Date.now();
+  for (const key of Object.keys(storeMap)) {
+    if (!storeMap[key] || storeMap[key].expiresAt < now) {
+      delete storeMap[key];
+    }
+  }
+
+  storeMap[token] = {
+    token,
+    userId: user.id,
+    email: user.email,
+    mobileNumber: targetMobile,
+    otpHash,
+    salt,
+    attempts: 0,
+    maxAttempts: 5,
+    expiresAt
+  };
+
+  return { token, maskedMobile: maskMobileNumber(targetMobile), expiresInSeconds };
+}
+
+function verifyStoredSmsOtp(db, storeMap, tokenKey, submittedCode) {
+  const record = storeMap[tokenKey];
+  if (!record) {
+    return { status: 400, error: 'Recovery session is invalid or has expired. Please request a new OTP.' };
+  }
+  if (!record.expiresAt || record.expiresAt < Date.now()) {
+    delete storeMap[tokenKey];
+    saveDB(db, true);
+    return { status: 400, error: 'OTP has expired. Please request a new one.' };
+  }
+
+  const maxAttempts = record.maxAttempts || 5;
+  if ((record.attempts || 0) >= maxAttempts) {
+    delete storeMap[tokenKey];
+    saveDB(db, true);
+    return { status: 429, error: 'Too many failed OTP attempts. Please request a new OTP.' };
+  }
+
+  const expectedHashBuf = Buffer.from(String(record.otpHash || ''), 'hex');
+  const actualHashBuf = Buffer.from(hashOtp(submittedCode, record.salt || ''), 'hex');
+  const isOtpValid = expectedHashBuf.length > 0 &&
+    expectedHashBuf.length === actualHashBuf.length &&
+    crypto.timingSafeEqual(expectedHashBuf, actualHashBuf);
+
+  if (!isOtpValid) {
+    record.attempts = (record.attempts || 0) + 1;
+    if (record.attempts >= maxAttempts) {
+      delete storeMap[tokenKey];
+      saveDB(db, true);
+      return { status: 429, error: 'Too many incorrect OTP attempts. Please request a new OTP.' };
+    }
+    saveDB(db, true);
+    const remaining = maxAttempts - record.attempts;
+    return {
+      status: 400,
+      error: `Incorrect OTP code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+    };
+  }
+
+  const user = db.users.find(u =>
+    (record.userId && u.id === record.userId) ||
+    (record.mobileNumber && u.mobileNumber === record.mobileNumber) ||
+    (record.email && u.email && u.email.toLowerCase() === record.email.toLowerCase())
+  );
+  if (!user) {
+    return { status: 404, error: 'User account not found.' };
+  }
+  return { user };
+}
+
+// 9a. Forgot ZenID (Request SMS OTP to Registered Mobile Number)
+app.post('/api/auth/forgot-zenid', async (req, res) => {
+  try {
+    const { countryCode, mobileNumber } = req.body || {};
+    const rawMobile = typeof mobileNumber === 'string' ? mobileNumber.trim() : '';
+    if (!rawMobile) {
+      return res.status(400).json({ error: 'Please enter your registered mobile number.' });
+    }
+
+    const normalizedMobile = normalizeMobileNumber(countryCode || '+91', rawMobile);
+    if (!isValidMobileNumber(normalizedMobile)) {
+      return res.status(400).json({ error: 'Please enter a valid registered mobile number.' });
+    }
+
+    let db = loadDB();
+    const matchMobile = (list) => (list || []).find(u =>
+      u.mobileNumber && (
+        u.mobileNumber === normalizedMobile ||
+        normalizeMobileNumber(countryCode || '+91', u.mobileNumber) === normalizedMobile
+      )
+    ) || null;
+
+    let user = matchMobile(db.users);
+    if (!user) {
+      await loadUsersFromCloud();
+      db = loadDB();
+      user = matchMobile(db.users);
+    }
+
+    if (!user) {
+      return res.status(404).json({ error: 'No account found with this mobile number.' });
+    }
+
+    db.zenIdRecoveryTokens = db.zenIdRecoveryTokens || {};
+    let challenge;
+    try {
+      challenge = await createAndSendSmsOtp(db.zenIdRecoveryTokens, user, normalizedMobile, 'forgot-zenid');
+    } catch (smsErr) {
+      if (smsErr && smsErr.code === 'SMS_NOT_CONFIGURED') {
+        return res.status(503).json({
+          error: 'SMS gateway is not configured on the server. Set FAST2SMS_API_KEY, TWILIO_*, or SMS_WEBHOOK_URL.',
+          smsConfigured: false
+        });
+      }
+      console.error(`[Auth] Failed to send ZenID recovery SMS OTP to ${maskMobileNumber(normalizedMobile)}:`, smsErr.message);
+      return res.status(502).json({ error: 'Failed to send SMS OTP. Please try again later.' });
+    }
+
+    saveDB(db, true);
+    console.log(`[Auth] ZenID recovery SMS OTP sent to ${challenge.maskedMobile} (userId=${user.id})`);
+
+    return res.json({
+      message: `A 6-digit SMS OTP has been sent to ${challenge.maskedMobile}.`,
+      recoveryToken: challenge.token,
+      maskedMobile: challenge.maskedMobile,
+      expiresInSeconds: challenge.expiresInSeconds
+    });
+  } catch (err) {
+    console.error('[Auth] Unexpected error in forgot-zenid:', err.message);
+    return res.status(500).json({ error: 'Unable to send ZenID recovery OTP right now.' });
+  }
+});
+
+// 9a-2. Verify Forgot ZenID SMS OTP -> Reveal ZenID & Auto-Login
+app.post('/api/auth/verify-forgot-zenid', (req, res) => {
+  const { recoveryToken, code, otp } = req.body || {};
+  const submittedCode = String(code !== undefined ? code : (otp !== undefined ? otp : '')).trim();
+
+  if (!recoveryToken || !submittedCode) {
+    return res.status(400).json({ error: 'Recovery token and 6-digit SMS OTP are required.' });
+  }
+
+  const db = loadDB();
+  db.zenIdRecoveryTokens = db.zenIdRecoveryTokens || {};
+  const outcome = verifyStoredSmsOtp(db, db.zenIdRecoveryTokens, recoveryToken, submittedCode);
+  if (outcome.error) {
+    return res.status(outcome.status).json({ error: outcome.error });
+  }
+
+  const user = outcome.user;
+  delete db.zenIdRecoveryTokens[recoveryToken];
+  const sessionToken = createSessionToken(db, user.id, true);
+  const deviceTrustToken = issueTrustedDeviceToken(user);
+  saveDB(db, true);
+  syncUsersToCloud(db.users, db.sessions);
+
+  return res.json({
+    success: true,
+    zenId: user.zenId,
+    message: `SMS OTP verified! Your ZenID is ${user.zenId}.`,
+    user: sanitizeUser(user),
+    token: sessionToken,
+    deviceTrustToken
+  });
+});
+
 // 9b. Forgot Password (Request SMS OTP)
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
@@ -1648,15 +1836,10 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       return res.status(400).json({ error: 'This account does not have a valid registered mobile number for SMS OTP.' });
     }
 
-    const resetToken = crypto.randomBytes(24).toString('hex');
-    const otp = crypto.randomInt(100000, 1000000).toString();
-    const salt = crypto.randomBytes(16).toString('hex');
-    const otpHash = hashOtp(otp, salt);
-    const expiresInSeconds = 600;
-    const expiresAt = Date.now() + expiresInSeconds * 1000;
-
+    db.passwordResetTokens = db.passwordResetTokens || {};
+    let challenge;
     try {
-      await sendSmsOtp(targetMobile, otp, 'password-reset');
+      challenge = await createAndSendSmsOtp(db.passwordResetTokens, user, targetMobile, 'password-reset');
     } catch (smsErr) {
       if (smsErr && smsErr.code === 'SMS_NOT_CONFIGURED') {
         return res.status(503).json({
@@ -1670,35 +1853,14 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       });
     }
 
-    db.passwordResetTokens = db.passwordResetTokens || {};
-    const now = Date.now();
-    for (const key of Object.keys(db.passwordResetTokens)) {
-      if (!db.passwordResetTokens[key] || db.passwordResetTokens[key].expiresAt < now) {
-        delete db.passwordResetTokens[key];
-      }
-    }
-
-    db.passwordResetTokens[resetToken] = {
-      resetToken,
-      userId: user.id,
-      email: user.email,
-      mobileNumber: targetMobile,
-      otpHash,
-      salt,
-      attempts: 0,
-      maxAttempts: 5,
-      expiresAt
-    };
     saveDB(db, true);
-
-    const maskedMobile = maskMobileNumber(targetMobile);
-    console.log(`[Auth] Password reset SMS OTP sent to ${maskedMobile} (userId=${user.id})`);
+    console.log(`[Auth] Password reset SMS OTP sent to ${challenge.maskedMobile} (userId=${user.id})`);
 
     return res.json({
-      message: `A 6-digit SMS OTP has been sent to ${maskedMobile}.`,
-      resetToken,
-      maskedMobile,
-      expiresInSeconds
+      message: `A 6-digit SMS OTP has been sent to ${challenge.maskedMobile}.`,
+      resetToken: challenge.token,
+      maskedMobile: challenge.maskedMobile,
+      expiresInSeconds: challenge.expiresInSeconds
     });
   } catch (err) {
     console.error('[Auth] Unexpected error in forgot-password:', err.message);
@@ -1717,43 +1879,9 @@ app.post('/api/auth/reset-password', (req, res) => {
 
   const db = loadDB();
   db.passwordResetTokens = db.passwordResetTokens || {};
-  const record = db.passwordResetTokens[resetToken];
-
-  if (!record) {
-    return res.status(400).json({ error: 'Recovery session is invalid or has expired. Please request a new OTP.' });
-  }
-
-  if (!record.expiresAt || record.expiresAt < Date.now()) {
-    delete db.passwordResetTokens[resetToken];
-    saveDB(db, true);
-    return res.status(400).json({ error: 'OTP has expired. Please request a new one.' });
-  }
-
-  const maxAttempts = record.maxAttempts || 5;
-  if ((record.attempts || 0) >= maxAttempts) {
-    delete db.passwordResetTokens[resetToken];
-    saveDB(db, true);
-    return res.status(429).json({ error: 'Too many failed OTP attempts. Please request a new OTP.' });
-  }
-
-  const expectedHashBuf = Buffer.from(String(record.otpHash || ''), 'hex');
-  const actualHashBuf = Buffer.from(hashOtp(submittedCode, record.salt || ''), 'hex');
-  const isOtpValid = expectedHashBuf.length > 0 &&
-    expectedHashBuf.length === actualHashBuf.length &&
-    crypto.timingSafeEqual(expectedHashBuf, actualHashBuf);
-
-  if (!isOtpValid) {
-    record.attempts = (record.attempts || 0) + 1;
-    if (record.attempts >= maxAttempts) {
-      delete db.passwordResetTokens[resetToken];
-      saveDB(db, true);
-      return res.status(429).json({ error: 'Too many incorrect OTP attempts. Please request a new OTP.' });
-    }
-    saveDB(db, true);
-    const remaining = maxAttempts - record.attempts;
-    return res.status(400).json({
-      error: `Incorrect OTP code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
-    });
+  const outcome = verifyStoredSmsOtp(db, db.passwordResetTokens, resetToken, submittedCode);
+  if (outcome.error) {
+    return res.status(outcome.status).json({ error: outcome.error });
   }
 
   const strength = validatePasswordStrength(newPassword);
@@ -1765,14 +1893,7 @@ app.post('/api/auth/reset-password', (req, res) => {
     return res.status(400).json({ error: 'Passwords do not match.' });
   }
 
-  const user = db.users.find(u =>
-    (record.userId && u.id === record.userId) ||
-    (record.mobileNumber && u.mobileNumber === record.mobileNumber) ||
-    (record.email && u.email && u.email.toLowerCase() === record.email.toLowerCase())
-  );
-  if (!user) {
-    return res.status(404).json({ error: 'User account not found.' });
-  }
+  const user = outcome.user;
 
   // Update password
   user.passwordHash = hashPassword(newPassword);
